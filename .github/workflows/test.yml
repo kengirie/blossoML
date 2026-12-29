@@ -18,15 +18,13 @@ jobs:
         uses: ocaml/setup-ocaml@v3
         with:
           ocaml-compiler: "5.2"
+          opam-repositories: |
+            default: git+https://github.com/ocaml/opam-repository.git
 
       - name: Install system dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libgmp-dev libffi-dev pkg-config libsqlite3-dev libsecp256k1-dev
-
-      - name: Add opam repositories
-        run: |
-          opam repo add --all --set-default default git+https://github.com/ocaml/opam-repository.git
 
       - name: Install dependencies
         run: opam install . --deps-only --with-test -y
