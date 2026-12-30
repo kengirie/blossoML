@@ -16,5 +16,6 @@ let () =
     "Request_body", Test_request_body.tests;
     "Stall_guard", Test_stall_guard.tests;
     "Keyed_lock", Test_keyed_lock.tests;
+    "Blossom_db", Test_blossom_db.tests;
     "Blob_service", Test_blob_service.tests;
   ]
