@@ -90,9 +90,11 @@ let body_of_string content =
   push None;
   Piaf.Body.of_string_stream stream
 
-let put ctx ?(body = body_of_string content) ?(max_size = 1024) uploader =
+let accept ~sha256:_ ~mime_type:_ = Ok ()
+
+let put ctx ?(body = body_of_string content) ?(max_size = 1024) ?(validate = accept) uploader =
   Service.save ~storage:ctx.storage ~db:ctx.db ~body
-    ~mime_type:"text/plain" ~uploader ~max_size
+    ~mime_type:"text/plain" ~uploader ~max_size ~validate
 
 let delete ctx pubkey =
   Service.delete ~storage:ctx.storage ~db:ctx.db ~sha256 ~pubkey
@@ -326,6 +328,32 @@ let test_failed_commit_is_rolled_back ctx =
   check (list string) "both are owners" [ alice; bob ]
     (List.sort compare (ok "list_owners" (Blossom_db.list_owners reader.db ~sha256)))
 
+(* #18: 検証で拒否された PUT は、既存の blob と所有者を変えない *)
+let test_rejected_put_changes_nothing ctx =
+  let reject ~sha256:hash ~mime_type =
+    check string "sha256 of the received body" sha256 hash;
+    check string "detected MIME type" "text/plain" mime_type;
+    Error (Domain.Auth_error "rejected")
+  in
+  let check_rejected uploader =
+    match put ctx ~validate:reject uploader with
+    | Error (Domain.Auth_error _) -> ()
+    | Error e -> failf "expected Auth_error, got %s" (error_to_string e)
+    | Ok _ -> fail "PUT should be rejected"
+  in
+  let owners () = ok "list_owners" (Blossom_db.list_owners ctx.db ~sha256) in
+  (* 新規 *)
+  check_rejected alice;
+  check (list string) "nothing stored" [] (files ctx);
+  check (list string) "no owner" [] (owners ());
+  (* 所有者自身・別ユーザーの再アップロード *)
+  let _ = ok "alice put" (put ctx alice) in
+  check_rejected alice;
+  check_rejected bob;
+  check_readable ctx;
+  check (list string) "only the blob" [ sha256 ] (files ctx);
+  check (list string) "alice is still the only owner" [ alice ] (owners ())
+
 let tests = [
   test_case "PUT survives concurrent DELETE by the only owner" `Quick
     (with_service test_put_during_owner_delete);
@@ -345,6 +373,8 @@ let tests = [
     (with_service test_cancelled_commit_completes);
   test_case "failed COMMIT does not affect later requests" `Quick
     (with_service test_failed_commit_is_rolled_back);
+  test_case "rejected PUT changes nothing" `Quick
+    (with_service test_rejected_put_changes_nothing);
 ]
 @ List.concat_map (fun table ->
     List.map (fun (name, test) ->
