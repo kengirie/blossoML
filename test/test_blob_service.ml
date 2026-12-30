@@ -8,6 +8,11 @@ module Hooked_storage = struct
   include Storage_eio.Impl
 
   let after_commit : (unit -> unit) ref = ref ignore
+  let unlink_fails = ref false
+
+  let unlink storage ~path =
+    if !unlink_fails then Error (Domain.Storage_error "Permission denied")
+    else Storage_eio.Impl.unlink storage ~path
 
   let commit storage received =
     let result = Storage_eio.Impl.commit storage received in
@@ -35,6 +40,7 @@ module Service = Blob_service.Make (Hooked_storage) (Hooked_db)
 
 let reset_hooks () =
   Hooked_storage.after_commit := ignore;
+  Hooked_storage.unlink_fails := false;
   Hooked_db.before_save := ignore;
   Hooked_db.after_remove_owner := ignore
 
@@ -406,6 +412,17 @@ let test_failed_delete_changes_nothing ~fail_during ctx =
   check (list string) "no files left" [] (files ctx);
   check_no_row ctx
 
+(* #25: ファイルを削除できなかった DELETE は、やり直しても成功扱いにしない *)
+let test_failed_unlink_is_reported_on_retry ctx =
+  let _ = ok "alice put" (put ctx alice) in
+  Hooked_storage.unlink_fails := true;
+  check_storage_error "DELETE" (delete ctx alice);
+  check_storage_error "retry" (delete ctx alice);
+  check (list string) "file is still there" [ sha256 ] (files ctx);
+  Hooked_storage.unlink_fails := false;
+  ok "retry after recovery" (delete ctx alice);
+  check (list string) "no files left" [] (files ctx)
+
 let test_delete_by_one_of_two_owners ctx =
   let _ = ok "alice put" (put ctx alice) in
   let _ = ok "bob put" (put ctx bob) in
@@ -447,6 +464,8 @@ let tests = [
   test_case "failed DELETE changes nothing (COMMIT)" `Quick
     (with_service (test_failed_delete_changes_nothing
       ~fail_during:(fun ctx f -> ignore (with_failing_commit ctx f))));
+  test_case "failed unlink is reported on retry" `Quick
+    (with_service test_failed_unlink_is_reported_on_retry);
   test_case "DELETE by one of two owners" `Quick
     (with_service test_delete_by_one_of_two_owners);
   test_case "rejected PUT changes nothing" `Quick
