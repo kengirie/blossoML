@@ -44,6 +44,7 @@ The codebase follows a core/shell architecture pattern:
 - `request_body.ml` - Size-limited request body reading
 - `blob_service.ml` - Blob upload/download orchestration
 - `storage_eio.ml` - Filesystem storage using Eio
+- `keyed_lock.ml` - Per-key lock serializing uploads and deletes of the same blob
 - `blossom_db.ml` - SQLite database via Caqti
 - `db_intf.ml`, `storage_intf.ml` - Interfaces
 

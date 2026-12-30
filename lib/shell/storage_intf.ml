@@ -2,8 +2,9 @@
 
 open Blossom_core
 
-(** ストリーミング保存の結果 *)
-type save_result = {
+(** 受信済みで、まだ最終パスに置かれていないデータ *)
+type received = {
+  temp_name: string;  (** 一時ファイル名 *)
   sha256: string;
   size: int;
   first_chunk: string option;
@@ -31,13 +32,23 @@ module type S = sig
   (** ファイルシステム操作のコンテキスト（Eio.Path.tなど） *)
   type t
 
-  (** ストリーミングでファイルを保存しながらSHA256を計算する
-      max_size: 最大サイズ（バイト）。超過時はエラーを返し一時ファイルを削除する *)
-  val save :
+  (** ボディを一時ファイルに受信しながらSHA256を計算する。
+      max_size: 最大サイズ（バイト）。超過時はエラーを返す。
+      失敗時は一時ファイルを残さない。成功時は、[commit] の有無や結果に
+      かかわらず、最後に必ず [discard] を呼ぶこと *)
+  val receive :
     t ->
     body:Piaf.Body.t ->
     max_size:int ->
-    (save_result, Domain.error) result
+    (received, Domain.error) result
+
+  (** 受信済みのデータを最終パス（sha256）に置く。既にファイルがあれば何もしない。
+      存在確認とリネームの間に他の処理が割り込めるため、同じ sha256 に対する
+      他の操作とは呼び出し側で排他すること *)
+  val commit : t -> received -> (unit, Domain.error) result
+
+  (** 一時ファイルが残っていれば削除する。最終パスのファイルには触れない *)
+  val discard : t -> received -> unit
 
   (** ストリーミングでファイルを取得する。
       [sw] には接続ごとのスイッチを渡すこと。[watch] で配信の進捗を通知する *)

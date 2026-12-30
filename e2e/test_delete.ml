@@ -839,6 +839,62 @@ let test_triple_owner_sequential_delete ~sw ~env =
   | Ok r ->
     if r.status <> 404 then failwith (Printf.sprintf "Expected 404 after all owners delete, got %d" r.status)
 
+(** 同じblobへのアップロードと削除を並行に送り、アップロードが成功したら
+    （本人は削除していないので）必ずダウンロードできることを確認する *)
+let check_concurrent_upload_and_delete ~sw ~env ~label ~bob_uploads_first ~allowed_delete_statuses =
+  let base_url = Config.base_url in
+  let now = Eio.Time.now (Eio.Stdenv.clock env) in
+  let expiration = Int64.of_float (now +. 3600.) in
+  let alice = Nostr_signer.generate_keypair () in
+  let bob = Nostr_signer.generate_keypair () in
+  let status what = function
+    | Error e -> failwith (Printf.sprintf "%s failed: %s" what e)
+    | Ok (response : Http_client.response) -> response.status
+  in
+  for round = 1 to 20 do
+    let content = Printf.sprintf "%s %f round %d" label now round in
+    let sha256 = sha256_hex content in
+    let blob_url = base_url ^ "/" ^ sha256 in
+    let upload keypair =
+      let auth = Nostr_signer.create_upload_auth ~keypair ~sha256 ~created_at:now ~expiration in
+      Http_client.put ~sw ~env ~url:(base_url ^ "/upload")
+        ~headers:[
+          ("Authorization", Nostr_signer.to_auth_header auth);
+          ("Content-Type", "text/plain");
+        ]
+        ~body:content ()
+      |> status "upload"
+    in
+    let delete keypair =
+      let auth = Nostr_signer.create_delete_auth ~keypair ~sha256 ~created_at:now ~expiration in
+      Http_client.delete ~sw ~env ~url:blob_url
+        ~headers:[("Authorization", Nostr_signer.to_auth_header auth)] ()
+      |> status "delete"
+    in
+    if bob_uploads_first && upload bob <> 200 then failwith "Bob's upload failed";
+    let upload_status, delete_status =
+      Eio.Fiber.pair (fun () -> upload alice) (fun () -> delete bob)
+    in
+    if upload_status <> 200 then
+      failwith (Printf.sprintf "round %d: upload returned status %d" round upload_status);
+    if not (List.mem delete_status allowed_delete_statuses) then
+      failwith (Printf.sprintf "round %d: delete returned status %d" round delete_status);
+    let get_status = Http_client.get ~sw ~env ~url:blob_url () |> status "GET" in
+    if get_status <> 200 then
+      failwith (Printf.sprintf "round %d: expected 200 after successful upload, got %d" round get_status)
+  done
+
+(** Test: The only owner deletes a blob while another user uploads the same content *)
+let test_owner_delete_during_upload ~sw ~env =
+  check_concurrent_upload_and_delete ~sw ~env ~label:"owner delete during upload"
+    ~bob_uploads_first:true ~allowed_delete_statuses:[200]
+
+(** Test: A non-owner cannot delete a new blob while it is being uploaded *)
+let test_non_owner_delete_during_upload ~sw ~env =
+  (* アップロード前なら404、アップロード後なら403 *)
+  check_concurrent_upload_and_delete ~sw ~env ~label:"non-owner delete during upload"
+    ~bob_uploads_first:false ~allowed_delete_statuses:[403; 404]
+
 (** All tests *)
 let tests = [
   ("delete", test_delete);
@@ -852,4 +908,6 @@ let tests = [
   ("second owner can delete after first", test_second_owner_can_delete_after_first);
   ("ownership toggle", test_ownership_toggle);
   ("triple owner sequential delete", test_triple_owner_sequential_delete);
+  ("owner delete during upload", test_owner_delete_during_upload);
+  ("non-owner delete during upload", test_non_owner_delete_during_upload);
 ]
