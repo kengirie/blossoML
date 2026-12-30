@@ -75,6 +75,11 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
 
   open Syntax
 
+  (** 同じ sha256 への保存と削除を1つずつ実行するためのロック。
+      ファイルの存在確認・所有者数の確認と、その結果に基づく更新との間に、
+      他のリクエストが割り込まないようにする *)
+  let locks = Keyed_lock.create ()
+
   (** ファイルの存在確認。存在しない場合はBlob_not_foundを返す *)
   let ensure_file_exists storage ~sha256 =
     let* exists = Storage.exists storage ~path:sha256 in
@@ -93,28 +98,33 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
     }
 
   let save ~storage ~db ~body ~mime_type:fallback_mime_type ~uploader ~max_size =
-    (* ストレージに保存（サイズ制限付き） *)
-    let* result = Storage.save storage ~body ~max_size in
+    (* 一時ファイルに受信（サイズ制限付き）。時間がかかるためロックの外で行う *)
+    let* received = Storage.receive storage ~body ~max_size in
+    Fun.protect ~finally:(fun () -> Storage.discard storage received) @@ fun () ->
+    let sha256 = received.sha256 in
     (* MIME type は常にバイト検査を優先し、検出できない場合のみフォールバックを使用 *)
     let final_mime_type =
-      Option.bind result.first_chunk Mime_detect.detect_from_bytes
+      Option.bind received.first_chunk Mime_detect.detect_from_bytes
       |> Option.value ~default:fallback_mime_type
     in
+    (* ファイルの存在確認から所有者の追加までを、同じblobの他の保存・削除と排他する *)
+    Keyed_lock.with_lock locks sha256 @@ fun () ->
+    let* () = Storage.commit storage received in
     (* DB操作失敗時はファイルも削除してエラーを返す *)
     let cleanup_on_error = function
       | Ok v -> Ok v
       | Error e ->
-          let _ = Storage.unlink storage ~path:result.sha256 in
+          let _ = Storage.unlink storage ~path:sha256 in
           Error e
     in
     (* DBにメタデータを保存（既存blobの場合は何もしない） *)
     let* () =
       cleanup_on_error
-        (Db.save db ~sha256:result.sha256 ~size:result.size ~mime_type:final_mime_type)
+        (Db.save db ~sha256 ~size:received.size ~mime_type:final_mime_type)
     in
     (* 所有者を追加（重複時は何もしない） *)
-    let* () = cleanup_on_error (Db.add_owner db ~sha256:result.sha256 ~pubkey:uploader) in
-    Ok (result.sha256, result.size, final_mime_type)
+    let* () = cleanup_on_error (Db.add_owner db ~sha256 ~pubkey:uploader) in
+    Ok (sha256, received.size, final_mime_type)
 
   let get_metadata ~storage ~db ~sha256 =
     match Db.get db ~sha256 with
@@ -139,6 +149,8 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
     Storage.get_range ~sw ~watch storage ~path:sha256 ~offset ~length
 
   let delete ~storage ~db ~sha256 ~pubkey =
+    (* 所有者数の確認から物理削除までを、同じblobの保存・他の削除と排他する *)
+    Keyed_lock.with_lock locks sha256 @@ fun () ->
     (* 1. まずBlobが存在するか確認（存在しない場合は404） *)
     match Db.get db ~sha256 with
     | Error (Domain.Blob_not_found _) ->

@@ -15,4 +15,6 @@ let () =
     "Range", Test_range.tests;
     "Request_body", Test_request_body.tests;
     "Stall_guard", Test_stall_guard.tests;
+    "Keyed_lock", Test_keyed_lock.tests;
+    "Blob_service", Test_blob_service.tests;
   ]
