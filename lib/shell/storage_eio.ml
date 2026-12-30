@@ -98,9 +98,11 @@ module Impl : Storage_intf.S with type t = Eio.Fs.dir_ty Eio.Path.t = struct
     let final_path = Eio.Path.(dir / received.sha256) in
     match file_exists_internal final_path with
     | Error e -> Error e
-    | Ok true -> Ok () (* 同じ内容のファイルが既にある（冪等性） *)
+    | Ok true -> Ok Storage_intf.Already_exists (* 冪等性 *)
     | Ok false ->
-        try Ok (Eio.Path.rename Eio.Path.(dir / received.temp_name) final_path)
+        try
+          Eio.Path.rename Eio.Path.(dir / received.temp_name) final_path;
+          Ok Storage_intf.Created
         with exn -> Error (Domain.Storage_error (Printexc.to_string exn))
 
   let discard dir (received : Storage_intf.received) =

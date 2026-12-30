@@ -21,9 +21,9 @@ module Hooked_db = struct
   let before_save : (unit -> unit) ref = ref ignore
   let before_delete : (unit -> unit) ref = ref ignore
 
-  let save db ~sha256 ~size ~mime_type =
+  let save db ~sha256 ~size ~mime_type ~owner =
     !before_save ();
-    Blossom_db.Impl.save db ~sha256 ~size ~mime_type
+    Blossom_db.Impl.save db ~sha256 ~size ~mime_type ~owner
 
   let delete db ~sha256 =
     !before_delete ();
@@ -42,6 +42,7 @@ type ctx = {
   clock : float Eio.Time.clock_ty Eio.Std.r;
   storage : Storage_eio.Impl.t;
   db : Blossom_db.t;
+  open_db : unit -> (Blossom_db.t, Domain.error) result;  (** 同じ DB への別の接続 *)
 }
 
 let alice = String.make 64 'a'
@@ -78,8 +79,8 @@ let with_service f () =
     Eio.Time.sleep clock 60.0;
     prerr_endline "blob service test timed out";
     exit 1);
-  let db = ok "init" (Blossom_db.init ~env ~sw ~dir:db_dir) in
-  f { sw; clock; storage; db }
+  let open_db () = Blossom_db.init ~env ~sw ~dir:db_dir in
+  f { sw; clock; storage; db = ok "init" (open_db ()); open_db }
 
 (* 実際のリクエストと同じくストリームのボディを作る
    （Body.of_string のボディは Piaf.Body.fold_string が完了しない） *)
@@ -249,6 +250,82 @@ let test_cancelled_commit_completes ctx =
     (ok "has_owner" (Blossom_db.has_owner ctx.db ~sha256 ~pubkey:alice));
   check_readable ctx
 
+let exec ctx sql =
+  Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    C.exec Caqti.Templater.(static T.(unit -->. unit) sql) ()) ctx.db
+  |> Result.map_error (fun e -> Domain.Storage_error (Caqti.Error.show e))
+  |> ok "exec"
+
+(* [table] への書き込みが失敗する状態で PUT し、失敗することを確認する *)
+let put_with_db_failure ctx ~table uploader =
+  exec ctx (Printf.sprintf
+    "CREATE TRIGGER fail_insert BEFORE INSERT ON %s BEGIN SELECT RAISE(ABORT, 'injected'); END" table);
+  (match put ctx uploader with
+   | Error (Domain.Storage_error _) -> ()
+   | Error e -> failf "expected Storage_error, got %s" (error_to_string e)
+   | Ok _ -> fail "PUT should fail");
+  exec ctx "DROP TRIGGER fail_insert"
+
+let check_no_row ctx =
+  match Blossom_db.get ctx.db ~sha256 with
+  | Error (Domain.Blob_not_found _) -> ()
+  | Ok _ -> fail "row should not exist"
+  | Error e -> failf "expected Blob_not_found, got %s" (error_to_string e)
+
+(* #17: DB 操作が失敗した PUT は、既にあったファイルや所有者を変えない *)
+let test_failed_put_keeps_existing_blob ~table ctx =
+  let _ = ok "bob put" (put ctx bob) in
+  (* 別のユーザー・所有者自身のどちらの PUT が失敗しても同じ *)
+  List.iter (fun uploader ->
+    put_with_db_failure ctx ~table uploader;
+    check_readable ctx;
+    check (list string) "only bob is an owner" [ bob ]
+      (ok "list_owners" (Blossom_db.list_owners ctx.db ~sha256)))
+    [ alice; bob ];
+  ok "bob can still delete" (delete ctx bob);
+  check (list string) "no files left" [] (files ctx)
+
+(* DB に行がない既存ファイル（後方互換）も、元の状態のまま残る *)
+let test_failed_put_keeps_orphaned_file ~table ctx =
+  Eio.Path.save ~create:(`Exclusive 0o644) Eio.Path.(ctx.storage / sha256) content;
+  put_with_db_failure ctx ~table alice;
+  check_readable ctx;
+  check_no_row ctx;
+  ok "can still be deleted" (delete ctx bob)
+
+(* 新規・削除済みの blob の PUT が失敗した場合は、ファイルも行も残さない *)
+let test_failed_put_leaves_nothing ~table ctx =
+  let check_nothing_left () =
+    put_with_db_failure ctx ~table alice;
+    check (list string) "no files left" [] (files ctx);
+    check_no_row ctx
+  in
+  check_nothing_left ();
+  let _ = ok "retry" (put ctx alice) in
+  check_readable ctx;
+  ok "delete" (delete ctx alice);
+  check_nothing_left ()
+
+(* 他のプロセスが DB を読んでいる間は COMMIT が失敗する。その PUT だけが失敗し、
+   後のリクエストには影響しない *)
+let test_failed_commit_is_rolled_back ctx =
+  let _ = ok "bob put" (put ctx bob) in
+  let reader = { ctx with db = ok "open reader" (ctx.open_db ()) } in
+  exec reader "BEGIN";
+  let _ = ok "read" (Blossom_db.get reader.db ~sha256) in
+  (match put ctx alice with
+   | Error (Domain.Storage_error _) -> ()
+   | Error e -> failf "expected Storage_error, got %s" (error_to_string e)
+   | Ok _ -> fail "PUT should fail while the database is being read");
+  exec reader "COMMIT";
+  check_readable ctx;
+  check (list string) "only bob is an owner" [ bob ]
+    (ok "list_owners" (Blossom_db.list_owners ctx.db ~sha256));
+  let _ = ok "alice put after the reader finished" (put ctx alice) in
+  (* 別の接続からも見える = 本当にコミットされている *)
+  check (list string) "both are owners" [ alice; bob ]
+    (List.sort compare (ok "list_owners" (Blossom_db.list_owners reader.db ~sha256)))
+
 let tests = [
   test_case "PUT survives concurrent DELETE by the only owner" `Quick
     (with_service test_put_during_owner_delete);
@@ -266,4 +343,13 @@ let tests = [
     (with_service test_cancelled_put);
   test_case "cancellation does not interrupt the commit" `Quick
     (with_service test_cancelled_commit_completes);
+  test_case "failed COMMIT does not affect later requests" `Quick
+    (with_service test_failed_commit_is_rolled_back);
 ]
+@ List.concat_map (fun table ->
+    List.map (fun (name, test) ->
+      test_case (Printf.sprintf "%s (%s)" name table) `Quick (with_service (test ~table)))
+      [ "failed PUT keeps an existing blob", test_failed_put_keeps_existing_blob;
+        "failed PUT keeps an orphaned file", test_failed_put_keeps_orphaned_file;
+        "failed PUT leaves nothing", test_failed_put_leaves_nothing ])
+    [ "blobs"; "blob_owners" ]

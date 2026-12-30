@@ -10,6 +10,11 @@ type received = {
   first_chunk: string option;
 }
 
+(** [commit] の結果 *)
+type commit_result =
+  | Created  (** 新しいファイルを置いた *)
+  | Already_exists  (** 同じ内容のファイルが既にあり、それをそのまま使う *)
+
 (** ストリーミング配信の進捗通知（停止監視用、[Stall_guard] を参照） *)
 type progress = {
   taken : unit -> unit;      (** 送信側が次のチャンクを取りに来た *)
@@ -45,7 +50,7 @@ module type S = sig
   (** 受信済みのデータを最終パス（sha256）に置く。既にファイルがあれば何もしない。
       存在確認とリネームの間に他の処理が割り込めるため、同じ sha256 に対する
       他の操作とは呼び出し側で排他すること *)
-  val commit : t -> received -> (unit, Domain.error) result
+  val commit : t -> received -> (commit_result, Domain.error) result
 
   (** 一時ファイルが残っていれば削除する。最終パスのファイルには触れない *)
   val discard : t -> received -> unit

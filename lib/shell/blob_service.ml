@@ -109,22 +109,17 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
     in
     (* ファイルの存在確認から所有者の追加までを、同じblobの他の保存・削除と排他する *)
     Keyed_lock.with_lock locks sha256 @@ fun () ->
-    let* () = Storage.commit storage received in
-    (* DB操作失敗時はファイルも削除してエラーを返す *)
-    let cleanup_on_error = function
-      | Ok v -> Ok v
-      | Error e ->
-          let _ = Storage.unlink storage ~path:sha256 in
-          Error e
-    in
-    (* DBにメタデータを保存（既存blobの場合は何もしない） *)
-    let* () =
-      cleanup_on_error
-        (Db.save db ~sha256 ~size:received.size ~mime_type:final_mime_type)
-    in
-    (* 所有者を追加（重複時は何もしない） *)
-    let* () = cleanup_on_error (Db.add_owner db ~sha256 ~pubkey:uploader) in
-    Ok (sha256, received.size, final_mime_type)
+    let* committed = Storage.commit storage received in
+    (* DBにメタデータと所有者を保存 *)
+    match Db.save db ~sha256 ~size:received.size ~mime_type:final_mime_type ~owner:uploader with
+    | Ok () -> Ok (sha256, received.size, final_mime_type)
+    | Error e ->
+        (* このリクエストが置いたファイルだけを削除する。
+           既にあったファイルは他のユーザーのものかもしれないので残す *)
+        (match committed with
+         | Storage_intf.Created -> ignore (Storage.unlink storage ~path:sha256)
+         | Storage_intf.Already_exists -> ());
+        Error e
 
   let get_metadata ~storage ~db ~sha256 =
     match Db.get db ~sha256 with
