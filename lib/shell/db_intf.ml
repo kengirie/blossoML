@@ -2,6 +2,11 @@
 
 open Blossom_core
 
+(** [remove_owner] の結果 *)
+type removal =
+  | Still_owned  (** 他の所有者がいるため、Blobは残っている *)
+  | Deleted  (** 所有者がいなくなり、Blobも論理削除した *)
+
 (** メタデータDB操作のシグネチャ *)
 module type S = sig
   (** DB接続/プールの型 *)
@@ -23,12 +28,6 @@ module type S = sig
     sha256:string ->
     (Domain.blob_descriptor, Domain.error) result
 
-  (** Blobを論理削除する（status = 'deleted' に更新） *)
-  val delete :
-    t ->
-    sha256:string ->
-    (unit, Domain.error) result
-
   (** 指定pubkeyがBlobの所有者かどうか判定する *)
   val has_owner :
     t ->
@@ -36,18 +35,14 @@ module type S = sig
     pubkey:string ->
     (bool, Domain.error) result
 
-  (** Blobから所有者を削除する *)
+  (** Blobから所有者を削除し、所有者がいなくなった場合はBlobも論理削除する
+      （status = 'deleted' に更新）。
+      1つのトランザクションで行い、失敗した場合はどちらも反映しない *)
   val remove_owner :
     t ->
     sha256:string ->
     pubkey:string ->
-    (unit, Domain.error) result
-
-  (** Blobの所有者数を取得する *)
-  val count_owners :
-    t ->
-    sha256:string ->
-    (int, Domain.error) result
+    (removal, Domain.error) result
 
   (** Blobの全所有者を取得する *)
   val list_owners :

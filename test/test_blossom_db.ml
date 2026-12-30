@@ -27,13 +27,11 @@ let operations : (string * (Blossom_db.t -> unit)) list = [
   "save", run (Blossom_db.save ~sha256 ~size:1 ~mime_type:"text/plain" ~owner:pubkey);
   "get", run (Blossom_db.get ~sha256);
   "has_owner", run (Blossom_db.has_owner ~sha256 ~pubkey);
-  "count_owners", run (Blossom_db.count_owners ~sha256);
   "list_owners", run (Blossom_db.list_owners ~sha256);
   "list_by_pubkey", run (Blossom_db.list_by_pubkey ~pubkey ~since:0L ~until:Int64.max_int
                            ~cursor:None ~limit:10);
   "save_report", run (Blossom_db.save_report ~report ~received_at:0L);
   "remove_owner", run (Blossom_db.remove_owner ~sha256 ~pubkey);
-  "delete", run (Blossom_db.delete ~sha256);
 ]
 
 let with_db f () =
