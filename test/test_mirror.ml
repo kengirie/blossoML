@@ -60,6 +60,28 @@ let test_validate_url_http () =
   | Ok () -> ()
   | Error _ -> fail "expected Ok"
 
+let test_validate_url_control_characters () =
+  List.iter (fun url ->
+    match Mirror.validate_url url with
+    | Error (Domain.Mirror_invalid_url _) -> ()
+    | _ -> fail (Printf.sprintf "expected Mirror_invalid_url for %S" url))
+    [ "http://example.com/x\r\nx-injected: yes"; "http://example.com/\n";
+      "http://example.com/a\tb"; "http://example.com/\x00"; "http://example.com/\x7f" ]
+
+(* The host is checked after decoding, before anything is sent *)
+let test_fetch_rejects_encoded_control_characters_in_host () =
+  Eio_main.run @@ fun env ->
+  Eio.Switch.run @@ fun sw ->
+  List.iter (fun url ->
+    match Blossom_shell.Http_client.fetch ~sw ~env url with
+    | Error (Domain.Mirror_invalid_url _) -> ()
+    | _ -> fail (Printf.sprintf "expected Mirror_invalid_url for %S" url))
+    [ "http://h.example%0d%0aX-Evil%3a%201/x";
+      "http://user@h.example%0A:80/";
+      (* two '@': Uri takes the host after the first one *)
+      "http://a@h.example%0d%0ax-evil%3a%201@b/x";
+      "http:///x" ]
+
 let test_validate_url_ftp () =
   match Mirror.validate_url "ftp://example.com/blob.pdf" with
   | Error e -> check bool "is invalid url error" true (is_mirror_invalid_url e)
@@ -531,6 +553,9 @@ let tests = [
   test_case "validate_url https" `Quick test_validate_url_https;
   test_case "validate_url http" `Quick test_validate_url_http;
   test_case "validate_url ftp" `Quick test_validate_url_ftp;
+  test_case "validate_url control characters" `Quick test_validate_url_control_characters;
+  test_case "fetch rejects control characters in the host" `Quick
+    test_fetch_rejects_encoded_control_characters_in_host;
   test_case "validate_url no scheme" `Quick test_validate_url_no_scheme;
   test_case "validate_url too short" `Quick test_validate_url_too_short;
   test_case "validate_url empty" `Quick test_validate_url_empty;

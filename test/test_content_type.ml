@@ -180,7 +180,16 @@ let test_policy_scenario_not_allowed () =
 
 (* === Test suite === *)
 
+let test_quoted_control_character () =
+  List.iter (fun c ->
+    let value = Printf.sprintf "text/html; x=\"\\%cx-injected: yes\"" c in
+    check bool (Printf.sprintf "%S is invalid" value) false (Content_type.is_valid value))
+    [ '\n'; '\r'; '\x00'; '\x7f' ];
+  check bool "escaped quote is still valid" true
+    (Content_type.is_valid "text/html; x=\"a\\\"b\"")
+
 let tests = [
+  test_case "escaped control character" `Quick test_quoted_control_character;
   (* Basic parsing *)
   test_case "parse simple image/png" `Quick test_parse_simple;
   test_case "parse application/octet-stream" `Quick test_parse_application;

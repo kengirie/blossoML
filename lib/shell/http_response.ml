@@ -71,6 +71,17 @@ let cors_headers = [
   ("access-control-max-age", "86400");
 ]
 
+(** クライアントが送った文字列を含み得るヘッダーの値から、制御文字を取り除く。
+    改行をそのまま出すと、ヘッダーが壊れたり、任意のヘッダーを追加されたりする *)
+let header_value =
+  String.map (fun c -> if Char.code c < 0x20 || c = '\x7f' then ' ' else c)
+
+(** エラーの理由を伝える X-Reason ヘッダー（JSON のエラーなど、改行を含むこともある） *)
+let x_reason message = "x-reason", header_value message
+
+(** 保存されている MIME type を返す Content-Type ヘッダー *)
+let content_type mime_type = "content-type", header_value mime_type
+
 (** blob descriptorをYojson値に変換する純粋関数 *)
 let descriptor_to_yojson (descriptor : Domain.blob_descriptor) : Yojson.Basic.t =
   `Assoc [
@@ -94,7 +105,7 @@ let descriptor_to_json (descriptor : Domain.blob_descriptor) =
 let create = function
   | Success_blob { data; mime_type; size } ->
       let headers = Headers.of_list (cors_headers @ [
-        ("content-type", mime_type);
+        content_type mime_type;
         ("content-length", string_of_int size);
         ("accept-ranges", "bytes");
       ]) in
@@ -102,7 +113,7 @@ let create = function
 
   | Success_blob_stream { body; mime_type; size } ->
       let headers = Headers.of_list (cors_headers @ [
-        ("content-type", mime_type);
+        content_type mime_type;
         ("content-length", string_of_int size);
         ("accept-ranges", "bytes");
       ]) in
@@ -110,7 +121,7 @@ let create = function
 
   | Success_blob_range { body; mime_type; start; end_; total } ->
       let headers = Headers.of_list (cors_headers @ [
-        ("content-type", mime_type);
+        content_type mime_type;
         ("content-length", string_of_int (end_ - start + 1));
         ("content-range", Printf.sprintf "bytes %d-%d/%d" start end_ total);
         ("accept-ranges", "bytes");
@@ -119,7 +130,7 @@ let create = function
 
   | Success_metadata { mime_type; size } ->
       let headers = Headers.of_list (cors_headers @ [
-        ("content-type", mime_type);
+        content_type mime_type;
         ("content-length", string_of_int size);
         ("accept-ranges", "bytes");
       ]) in
@@ -171,49 +182,49 @@ let create = function
       Response.create ~headers `No_content
 
   | Error_not_found message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Not_found
 
   | Error_unauthorized message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Unauthorized
 
   | Error_forbidden message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Forbidden
 
   | Error_bad_request message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Bad_request
 
   | Error_length_required message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Length_required
 
   | Error_payload_too_large message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Payload_too_large
 
   | Error_unsupported_media_type message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Unsupported_media_type
 
   | Error_range_not_satisfiable { total } ->
       let message = "Range not satisfiable" in
       let headers = Headers.of_list (cors_headers @ [
         ("content-range", Printf.sprintf "bytes */%d" total);
-        ("x-reason", message);
+        x_reason message;
       ]) in
       Response.create ~headers ~body:(Body.of_string message) `Range_not_satisfiable
 
   | Error_internal message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Internal_server_error
 
   | Error_bad_gateway message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message)]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message]) in
       Response.create ~headers ~body:(Body.of_string message) `Bad_gateway
 
   | Error_service_unavailable message ->
-      let headers = Headers.of_list (cors_headers @ [("x-reason", message); ("retry-after", "10")]) in
+      let headers = Headers.of_list (cors_headers @ [x_reason message; ("retry-after", "10")]) in
       Response.create ~headers ~body:(Body.of_string message) `Service_unavailable

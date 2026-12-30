@@ -119,6 +119,14 @@ let fetch ~sw ~env url =
   | Error e -> Error e
   | Ok () ->
     let uri = Uri.of_string url in
+    (* Piaf uses the percent-decoded host for DNS and the Host header, so
+       "%0d%0a" in it would add headers to the outgoing request. Check the
+       very value that Piaf uses rather than parsing the URL again. *)
+    match Uri.host uri with
+    | None -> Error (Domain.Mirror_invalid_url "URL has no host")
+    | Some host when Mirror.has_control_characters host ->
+      Error (Domain.Mirror_invalid_url "Host must not contain control characters")
+    | Some _ ->
     (* Shared ref: records SSRF block even if Piaf swallows the exception.
        The getaddrinfo hook writes here BEFORE raising Ssrf_blocked, so we
        can detect the block regardless of whether Piaf converts the

@@ -75,8 +75,9 @@ let is_qtext = function
   | '"' | '\\' -> false
   | c -> not (is_ctl c)
 
+(* Control characters are not allowed in HTTP headers, even when escaped *)
 let quoted_pair =
-  char '\\' *> any_char >>| String.make 1
+  char '\\' *> satisfy (fun c -> not (is_ctl c)) >>| String.make 1
 
 let qcontent =
   (take_while1 is_qtext)

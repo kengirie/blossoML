@@ -1280,6 +1280,24 @@ let test_upload_streaming_exceeds_max ~sw ~env =
     if response.status <> 413 then
       failwith (Printf.sprintf "Expected 413 for streaming size exceed, got %d" response.status)
 
+(** Test: a line break hidden in a quoted Content-Type parameter is rejected, as
+    it would add a header to every response that serves the blob *)
+let test_upload_content_type_with_line_break ~sw ~env =
+  let now = Eio.Time.now (Eio.Stdenv.clock env) in
+  let content = Printf.sprintf "content type with line break %f" now in
+  let auth = Nostr_signer.create_upload_auth ~keypair:(Nostr_signer.generate_keypair ())
+      ~sha256:(sha256_hex content) ~created_at:now ~expiration:(Int64.of_float (now +. 3600.)) in
+  match Http_client.put ~sw ~env ~url:(Config.base_url ^ "/upload")
+          ~headers:[
+            ("Authorization", Nostr_signer.to_auth_header auth);
+            ("Content-Type", "text/html; x=\"\\\nx-injected: yes\"");
+          ]
+          ~body:content () with
+  | Error e -> failwith ("Request failed unexpectedly: " ^ e)
+  | Ok response ->
+    if response.status <> 400 then
+      failwith (Printf.sprintf "Expected 400 for a line break in Content-Type, got %d" response.status)
+
 (** All tests *)
 let tests = [
   ("upload and download", test_upload_and_download);
@@ -1291,6 +1309,7 @@ let tests = [
   ("upload with invalid base64", test_upload_with_invalid_base64);
   ("upload with wrong t tag", test_upload_with_wrong_t_tag);
   ("upload with sha256 mismatch", test_upload_with_sha256_mismatch);
+  ("upload Content-Type with line break", test_upload_content_type_with_line_break);
   ("re-upload with sha256 mismatch keeps blob", test_reupload_with_sha256_mismatch_keeps_blob);
   ("re-upload with invalid Content-Type keeps blob", test_reupload_with_invalid_content_type_keeps_blob);
   ("upload without expiration", test_upload_without_expiration);

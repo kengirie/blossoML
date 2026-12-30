@@ -157,11 +157,25 @@ let test_put_report_rejects_too_many_x_tags ~sw ~env =
     if response.status <> 400 then
       failwith (Printf.sprintf "Expected 400 for too many x tags, got %d" response.status)
 
+(** Test: a JSON syntax error is reported with a well-formed response.
+    The parser's message has several lines, which must not break the headers. *)
+let test_put_report_rejects_malformed_json ~sw ~env =
+  match Http_client.put ~sw ~env ~url:(Config.base_url ^ "/report")
+          ~headers:[("Content-Type", "application/json")] ~body:"not json" () with
+  | Error e -> failwith ("Request failed: " ^ e)
+  | Ok response ->
+    if response.status <> 400 then
+      failwith (Printf.sprintf "Expected 400 for malformed JSON, got %d" response.status);
+    (match List.assoc_opt "content-length" response.headers with
+     | Some n when int_of_string n = String.length response.body -> ()
+     | _ -> failwith "Response headers after X-Reason are missing")
+
 let tests = [
   ("GET / returns ToS", test_get_root_terms_of_service);
   ("PUT /report accepted", test_put_report_accepted);
   ("PUT /report multiple x tags", test_put_report_multiple_x_tags);
   ("PUT /report rejects invalid body", test_put_report_rejects_invalid_body);
+  ("PUT /report rejects malformed JSON", test_put_report_rejects_malformed_json);
   ("PUT /report rejects unknown type", test_put_report_rejects_unknown_type);
   ("PUT /report rejects oversized body", test_put_report_rejects_oversized_body);
   ("PUT /report rejects too many x tags", test_put_report_rejects_too_many_x_tags);
