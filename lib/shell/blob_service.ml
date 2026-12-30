@@ -205,6 +205,9 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
         save ~storage ~db ~body:fetch_result.body ~mime_type:fallback_mime_type ~uploader ~max_size ~validate
         |> Result.map_error (function
           (* ボディの送信元はリモートサーバーなので、クライアントのエラーにはしない *)
-          | Domain.Body_error msg -> Domain.Mirror_fetch_error ("Failed to download the blob: " ^ msg)
+          | Domain.Body_error msg ->
+              (* 接続エラーと同じく、詳細はログにだけ残す *)
+              Eio.traceln "Failed to download %S: %S" url msg;
+              Domain.Mirror_fetch_error "The remote blob could not be downloaded completely"
           | e -> e)
 end
