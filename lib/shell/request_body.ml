@@ -11,11 +11,11 @@ exception Too_large of int
       （HTTP層が Content-Length を超えるバイトを渡さないため、上限内に収まる）
     - チャンク転送など長さ不明の場合は、読み込み中の累計で打ち切る
 
-    上限超過は [Payload_too_large]、受信エラーは [Storage_error] を返す。 *)
+    上限超過は [Payload_too_large]、受信エラーは [Body_error] を返す。 *)
 let read_limited ~max_size body =
   let of_piaf = function
     | Ok s -> Ok s
-    | Error e -> Error (Domain.Storage_error (Piaf.Error.to_string e))
+    | Error e -> Error (Domain.Body_error (Piaf.Error.to_string e))
   in
   match Piaf.Body.length body with
   | `Fixed n when n > Int64.of_int max_size ->

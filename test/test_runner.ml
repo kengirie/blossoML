@@ -18,4 +18,5 @@ let () =
     "Keyed_lock", Test_keyed_lock.tests;
     "Blossom_db", Test_blossom_db.tests;
     "Blob_service", Test_blob_service.tests;
+    "Http_server", Test_http_server.tests;
   ]

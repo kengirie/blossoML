@@ -203,4 +203,8 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
         let fallback_mime_type = "application/octet-stream" in
         (* 3. 既存のsave関数を使用して保存（バイト検査はsave内で実行） *)
         save ~storage ~db ~body:fetch_result.body ~mime_type:fallback_mime_type ~uploader ~max_size ~validate
+        |> Result.map_error (function
+          (* ボディの送信元はリモートサーバーなので、クライアントのエラーにはしない *)
+          | Domain.Body_error msg -> Domain.Mirror_fetch_error ("Failed to download the blob: " ^ msg)
+          | e -> e)
 end

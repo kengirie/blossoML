@@ -22,10 +22,16 @@ let log_response ~request response =
     status
     headers
 
-(** Domain.errorをHttp_response.response_kindに変換するヘルパー *)
+(** Domain.errorをHttp_response.response_kindに変換するヘルパー。
+    内部エラーのメッセージ（DBのパスやSQL、例外の内容など）はログにだけ残し、
+    クライアントには固定の文言を返す *)
 let error_to_response_kind = function
   | Domain.Blob_not_found _ -> Http_response.Error_not_found "Blob not found"
-  | Domain.Storage_error msg -> Http_response.Error_internal msg
+  | Domain.Storage_error msg ->
+      Eio.traceln "Internal error: %s" msg;
+      Http_response.Error_internal "Internal server error"
+  | Domain.Body_error msg ->
+      Http_response.Error_bad_request ("Failed to read the request body: " ^ msg)
   | Domain.Invalid_size s -> Http_response.Error_bad_request (Printf.sprintf "Invalid size: %d" s)
   | Domain.Invalid_hash h -> Http_response.Error_bad_request (Printf.sprintf "Invalid hash: %s" h)
   | Domain.Payload_too_large (actual, max) ->
@@ -184,7 +190,8 @@ let handle_list ~clock ~data_dir ~db ~base_url ~headers ~uri pubkey =
         else
           (match BlobService.get_metadata ~storage:data_dir ~db ~sha256:sha with
            | Ok meta -> Ok (Some (meta.uploaded, sha))
-           | Error _ -> Error (Http_response.Error_bad_request "Invalid cursor"))
+           | Error (Domain.Blob_not_found _) -> Error (Http_response.Error_bad_request "Invalid cursor")
+           | Error e -> Error (error_to_response_kind e))
   in
   (* Authorization is optional for /list (BUD-11/BUD-12) *)
   let* () =
@@ -321,6 +328,7 @@ let handle_upload ~clock ~data_dir ~db ~base_url ~headers ~body =
         Eio.traceln "Save failed: %s"
           (match e with
            | Domain.Storage_error m -> m
+           | Domain.Body_error m -> m
            | Domain.Auth_error m -> m
            | Domain.Unsupported_media_type m -> m
            | Domain.Invalid_content_type m -> m

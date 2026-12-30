@@ -83,7 +83,7 @@ module Impl : Storage_intf.S with type t = Eio.Fs.dir_ty Eio.Path.t = struct
     | Error e ->
         (* Piaf.Body.fold_string のエラー *)
         remove_temp dir temp_name;
-        Error (Domain.Storage_error (Piaf.Error.to_string e))
+        Error (Domain.Body_error (Piaf.Error.to_string e))
     | exception Size_limit_exceeded size ->
         remove_temp dir temp_name;
         Error (Domain.Payload_too_large (size, max_size))
