@@ -192,7 +192,25 @@ module Db = struct
     |sql}
 end
 
-type t = (Caqti_eio.connection, Caqti.Error.t) Caqti_eio.Pool.t
+type t = {
+  pool : (Caqti_eio.connection, Caqti.Error.t) Caqti_eio.Pool.t;
+  turn : Eio.Mutex.t;  (** 接続を使う順番。[with_connection] を参照 *)
+}
+
+(** 接続を借りて [f] を実行する。DB へのアクセスは必ずこれを通すこと。
+
+    SQLite の接続は1本だけなので、順番待ちが必要になる。Caqti 3.0.0 の
+    プールの順番待ちには次の問題があるため、手前の [turn] で待つ:
+
+    - 待っているファイバーがキャンセルされるとプール内部のロックが解放されず、
+      以後の DB 操作がすべて止まる
+    - 先着順ではないため、混雑している間ずっと待たされ続けることがある
+
+    [turn] は先着順で、待っている間はキャンセルできる。順番が来た後は
+    接続とトランザクションを途中の状態で残さないよう、最後まで実行する *)
+let with_connection f { pool; turn } =
+  Eio.Mutex.use_ro turn (fun () ->
+    Eio.Cancel.protect (fun () -> Caqti_eio.Pool.use f pool))
 
 let init ~env ~sw ~dir =
   let db_path = Eio.Path.(dir / "blossom.db") in
@@ -201,8 +219,9 @@ let init ~env ~sw ~dir =
   match Caqti_eio_unix.connect_pool ~sw ~stdenv:(env :> Caqti_eio.stdenv) uri with
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
   | Ok pool ->
+      let db = { pool; turn = Eio.Mutex.create () } in
       let init_result =
-        Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+        with_connection (fun (module C : Caqti_eio.CONNECTION) ->
           Result.bind (C.exec Db.create_blobs_table ()) @@ fun () ->
           Result.bind (C.exec Db.create_blobs_uploaded_at_index ()) @@ fun () ->
           Result.bind (C.exec Db.create_blob_owners_table ()) @@ fun () ->
@@ -211,10 +230,10 @@ let init ~env ~sw ~dir =
           Result.bind (C.exec Db.create_blob_reports_table ()) @@ fun () ->
           Result.bind (C.exec Db.create_blob_reports_sha256_index ()) @@ fun () ->
           C.exec Db.create_report_events_table ()
-        ) pool
+        ) db
       in
       match init_result with
-      | Ok () -> Ok pool
+      | Ok () -> Ok db
       | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
 (** [f] を1つのトランザクションで実行する。失敗した場合は必ずロールバックする。
@@ -230,24 +249,24 @@ let in_transaction (module C : Caqti_eio.CONNECTION) f =
       ignore (C.rollback ());
       error
 
-let save pool ~sha256 ~size ~mime_type ~owner =
+let save db ~sha256 ~size ~mime_type ~owner =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       in_transaction (module C) (fun () ->
         let open Syntax in
         let* () = C.exec Db.save_blob (sha256, Some mime_type, Some (Int64.of_int size)) in
         C.exec Db.add_owner (sha256, owner))
-    ) pool
+    ) db
   in
   match result with
   | Ok () -> Ok ()
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let get pool ~sha256 =
+let get db ~sha256 =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       C.find_opt Db.get_blob sha256
-    ) pool
+    ) db
   in
   match result with
   | Ok (Some (sha, uploaded_at, mime, size)) ->
@@ -261,67 +280,67 @@ let get pool ~sha256 =
   | Ok None -> Error (Domain.Blob_not_found sha256)
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let delete pool ~sha256 =
+let delete db ~sha256 =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       C.exec Db.delete_blob sha256
-    ) pool
+    ) db
   in
   match result with
   | Ok () -> Ok ()
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let has_owner pool ~sha256 ~pubkey =
+let has_owner db ~sha256 ~pubkey =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       C.find_opt Db.has_owner (sha256, pubkey)
-    ) pool
+    ) db
   in
   match result with
   | Ok (Some _) -> Ok true
   | Ok None -> Ok false
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let remove_owner pool ~sha256 ~pubkey =
+let remove_owner db ~sha256 ~pubkey =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       C.exec Db.remove_owner (sha256, pubkey)
-    ) pool
+    ) db
   in
   match result with
   | Ok () -> Ok ()
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let count_owners pool ~sha256 =
+let count_owners db ~sha256 =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       C.find Db.count_owners sha256
-    ) pool
+    ) db
   in
   match result with
   | Ok count -> Ok count
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let list_owners pool ~sha256 =
+let list_owners db ~sha256 =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       C.collect_list Db.list_owners sha256
-    ) pool
+    ) db
   in
   match result with
   | Ok owners -> Ok owners
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let list_by_pubkey pool ~pubkey ~since ~until ~cursor ~limit =
+let list_by_pubkey db ~pubkey ~since ~until ~cursor ~limit =
   let cursor_uploaded, cursor_sha256 = match cursor with
     | None -> 0L, ""
     | Some (u, s) -> u, s
   in
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       C.collect_list Db.list_blobs_by_pubkey
         (pubkey, since, until, cursor_uploaded, cursor_sha256, limit)
-    ) pool
+    ) db
   in
   match result with
   | Ok rows ->
@@ -337,9 +356,9 @@ let list_by_pubkey pool ~pubkey ~since ~until ~cursor ~limit =
       Ok descriptors
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let save_report pool ~(report : Report.t) ~received_at =
+let save_report db ~(report : Report.t) ~received_at =
   let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
       in_transaction (module C) (fun () ->
         let open Syntax in
         let* () =
@@ -355,7 +374,7 @@ let save_report pool ~(report : Report.t) ~received_at =
              Report.report_type_to_string entry.report_type,
              report.e_tag, report.p_tag, report.created_at, received_at)
         ) (Ok ()) report.entries)
-    ) pool
+    ) db
   in
   match result with
   | Ok () -> Ok ()

@@ -253,7 +253,7 @@ let test_cancelled_commit_completes ctx =
   check_readable ctx
 
 let exec ctx sql =
-  Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
+  Blossom_db.with_connection (fun (module C : Caqti_eio.CONNECTION) ->
     C.exec Caqti.Templater.(static T.(unit -->. unit) sql) ()) ctx.db
   |> Result.map_error (fun e -> Domain.Storage_error (Caqti.Error.show e))
   |> ok "exec"
