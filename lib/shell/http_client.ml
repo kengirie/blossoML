@@ -139,9 +139,11 @@ let fetch ~sw ~env url =
       try
         match Piaf.Client.Oneshot.get ~config ~headers:[] ~sw safe_env uri with
         | Error err ->
-          let msg = Piaf.Error.to_string err in
-          Error (Domain.Mirror_fetch_error
-            (Printf.sprintf "Failed to fetch %s: %s" url msg))
+          (* The details include the resolved address and how the connection
+             failed, so they are only logged and not sent to the client.
+             They can also contain text from the URL, so escape line breaks *)
+          Eio.traceln "Failed to fetch %S: %S" url (Piaf.Error.to_string err);
+          Error (Domain.Mirror_fetch_error "Failed to fetch the remote blob")
         | Ok response ->
           let status = Piaf.Response.status response in
           let code = Piaf.Status.to_code status in

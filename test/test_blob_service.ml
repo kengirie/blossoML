@@ -237,6 +237,73 @@ let test_truncated_body ({ env; _ } as ctx) =
    | Ok _ -> fail "PUT should fail");
   check (list string) "no files left" [] (files ctx)
 
+(* 名前解決の結果を公開アドレスに固定し、接続先だけをローカルの [port] に差し替える。
+   ローカルのアドレスからはミラーできない（SSRF 対策）ため、その内側でテストする *)
+module Fake_net = struct
+  type t = { real : [ `Unix | `Generic ] Eio.Net.ty Eio.Std.r; port : int }
+  type tag = [ `Unix | `Generic ]
+
+  let connect t ~sw _ =
+    (Eio.Net.connect ~sw t.real (`Tcp (Eio.Net.Ipaddr.V4.loopback, t.port))
+      :> tag Eio.Net.stream_socket_ty Eio.Std.r)
+  let getaddrinfo _ ~service:_ _ = [ `Tcp (Eio.Net.Ipaddr.of_raw "\x01\x01\x01\x01", 80) ]
+  let listen _ ~reuse_addr:_ ~reuse_port:_ ~backlog:_ ~sw:_ _ = assert false
+  let datagram_socket _ ~reuse_addr:_ ~reuse_port:_ ~sw:_ _ = assert false
+  let getnameinfo t addr = Eio.Net.getnameinfo t.real addr
+end
+
+let env_connecting_to (env : Eio_unix.Stdenv.base) ~port : Eio_unix.Stdenv.base =
+  let net = Eio.Resource.T ({ Fake_net.real = env#net; port }, Eio.Net.Pi.network (module Fake_net)) in
+  object
+    method net = net
+    method clock = env#clock
+    method mono_clock = env#mono_clock
+    method domain_mgr = env#domain_mgr
+    method process_mgr = env#process_mgr
+    method secure_random = env#secure_random
+    method fs = env#fs
+    method cwd = env#cwd
+    method stdin = env#stdin
+    method stdout = env#stdout
+    method stderr = env#stderr
+    method debug = env#debug
+    method backend_id = env#backend_id
+  end
+
+(* #27: ミラーの失敗理由に、接続先のアドレスや内部のエラーを含めない *)
+let test_mirror_errors_are_generic ctx =
+  let mirror ~port url =
+    match Service.mirror ~sw:ctx.sw ~env:(env_connecting_to ctx.env ~port)
+            ~storage:ctx.storage ~db:ctx.db ~url ~uploader:alice ~max_size:1024 ~validate:accept with
+    | Error (Domain.Mirror_fetch_error m) -> m
+    | Error e -> failf "expected Mirror_fetch_error, got %s" (error_to_string e)
+    | Ok _ -> fail "mirror should fail"
+  in
+  let listen sw =
+    let listener = Eio.Net.listen ~sw ~backlog:1 (Eio.Stdenv.net ctx.env)
+      (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+    match Eio.Net.listening_addr listener with
+    | `Tcp (_, port) -> listener, port
+    | `Unix _ -> assert false
+  in
+  (* 接続できない場合（閉じたポート） *)
+  let closed_port = Eio.Switch.run (fun sw -> snd (listen sw)) in
+  check string "connection refused" "Failed to fetch the remote blob"
+    (mirror ~port:closed_port "http://blossom.example/x");
+  (* 転送が途中で切れた場合 *)
+  let listener, port = listen ctx.sw in
+  let (), reason =
+    Eio.Fiber.pair
+      (fun () ->
+        Eio.Switch.run @@ fun sw ->
+        let flow, _ = Eio.Net.accept ~sw listener in
+        let _ = Eio.Buf_read.(line (of_flow ~max_size:4096 flow)) in
+        Eio.Flow.copy_string "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort" flow)
+      (fun () -> mirror ~port "http://blossom.example/x")
+  in
+  check string "truncated" "The remote blob could not be downloaded completely" reason;
+  check (list string) "no files left" [] (files ctx)
+
 let test_empty_blob ctx =
   let empty_sha256 = Digestif.SHA256.(to_hex (digest_string "")) in
   (* Content-Length: 0 と、長さ不明で中身が空の場合 *)
@@ -429,6 +496,7 @@ let tests = [
   test_case "random concurrent PUT and DELETE" `Quick
     (with_service test_random_interleavings);
   test_case "no temporary files left" `Quick (with_service test_no_temp_files_left);
+  test_case "mirror errors are generic" `Quick (with_service test_mirror_errors_are_generic);
   test_case "empty blob" `Quick (with_service test_empty_blob);
   test_case "truncated body" `Quick
     (with_service test_truncated_body);

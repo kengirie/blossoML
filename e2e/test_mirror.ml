@@ -354,6 +354,17 @@ let assert_ssrf_blocked response label =
     failwith (Printf.sprintf "%s: expected body 'URL not allowed', got '%s'"
       label response.body)
 
+(** Test: connection errors do not reveal details such as the resolved address *)
+let test_mirror_connection_error_is_generic ~sw ~env =
+  match mirror_ssrf_request ~sw ~env "http://nonexistent.invalid/blob" with
+  | Error e -> failwith ("Request failed unexpectedly: " ^ e)
+  | Ok response ->
+    if response.status <> 502 then
+      failwith (Printf.sprintf "Expected 502 for an unreachable host, got %d" response.status);
+    let expected = "Failed to fetch the remote blob" in
+    if List.assoc_opt "x-reason" response.headers <> Some expected || response.body <> expected then
+      failwith ("Unexpected details in the response: " ^ response.body)
+
 (** Test: Mirror localhost should be blocked with 400 *)
 let test_mirror_ssrf_localhost ~sw ~env =
   match mirror_ssrf_request ~sw ~env "http://localhost/" with
@@ -414,4 +425,5 @@ let tests = [
   ("mirror SSRF: loopback IP blocked", test_mirror_ssrf_loopback_ip);
   ("mirror SSRF: cloud metadata blocked", test_mirror_ssrf_cloud_metadata);
   ("mirror SSRF: bracketed scoped IPv6 blocked", test_mirror_ssrf_bracketed_scoped_ipv6);
+  ("mirror connection error is generic", test_mirror_connection_error_is_generic);
 ]
