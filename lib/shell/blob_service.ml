@@ -152,6 +152,19 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
     let* () = ensure_file_exists storage ~sha256 in
     Storage.get_range ~sw ~watch storage ~path:sha256 ~offset ~length
 
+  (** ファイルを物理削除する。既に存在しない場合は成功扱い *)
+  let remove_file storage ~sha256 =
+    match Storage.unlink storage ~path:sha256 with
+    | Ok () | Error (Domain.Blob_not_found _) -> Ok ()
+    | Error e ->
+        (* エラーをログ出力して調査用に記録 *)
+        Eio.traceln "WARNING: Failed to unlink file %s: %s" sha256
+          (match e with
+           | Domain.Storage_error msg -> msg
+           | Domain.Forbidden msg -> msg
+           | _ -> "Unknown error");
+        Error e
+
   let delete ~storage ~db ~sha256 ~pubkey =
     (* 所有者数の確認から物理削除までを、同じblobの保存・他の削除と排他する *)
     Keyed_lock.with_lock locks sha256 @@ fun () ->
@@ -161,8 +174,7 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
         (* DBにない場合もファイルがあるか確認（後方互換性）
            ファイルはあるがDBにない場合は削除を許可（orphaned file） *)
         let* () = ensure_file_exists storage ~sha256 in
-        let _ = Storage.unlink storage ~path:sha256 in
-        Ok ()
+        remove_file storage ~sha256
     | Error e -> Error e
     | Ok _ ->
         (* 2. 所有者かどうか確認（所有者でない場合は拒否） *)
@@ -177,19 +189,7 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
         | Db_intf.Still_owned -> Ok ()
         | Db_intf.Deleted ->
             (* 4. DBに反映できた後でファイルを物理削除 *)
-            match Storage.unlink storage ~path:sha256 with
-            | Ok () -> Ok ()
-            | Error (Domain.Blob_not_found _) ->
-                (* ファイルが既に存在しない場合は成功扱い *)
-                Ok ()
-            | Error e ->
-                (* エラーをログ出力して調査用に記録 *)
-                Eio.traceln "WARNING: Failed to unlink file %s: %s" sha256
-                  (match e with
-                   | Domain.Storage_error msg -> msg
-                   | Domain.Forbidden msg -> msg
-                   | _ -> "Unknown error");
-                Error e
+            remove_file storage ~sha256
 
   let mirror ~sw ~env ~storage ~db ~url ~uploader ~max_size ~validate =
     (* 1. リモートURLからblobをダウンロード *)
