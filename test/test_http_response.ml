@@ -271,7 +271,45 @@ let test_error_to_response_kind_payload_too_large () =
   let response = Http_response.create response_kind in
   check int "Payload_too_large maps to 413" 413 (get_status response)
 
+(* #26: クライアントが送った文字列や JSON のエラーメッセージに改行が含まれていても、
+   ヘッダーを壊したり追加したりしない *)
+let test_reason_header_is_single_line () =
+  let message = "bad url http://a/\r\nx-injected: yes\nLine 1:\t\x00\x7fエラー" in
+  List.iter (fun kind ->
+    let response = Http_response.create kind in
+    let reason = Option.get (get_header response "x-reason") in
+    check bool "no control characters" false
+      (String.exists (fun c -> Char.code c < 0x20 || c = '\x7f') reason);
+    check bool "text is kept" true (String.starts_with ~prefix:"bad url http://a/" reason);
+    check bool "non-ASCII text is kept" true (String.ends_with ~suffix:"エラー" reason);
+    check (result string reject) "body is unchanged" (Ok message)
+      (Result.map_error ignore (Body.to_string (Response.body response))))
+    [ Http_response.Error_not_found message;
+      Error_unauthorized message;
+      Error_forbidden message;
+      Error_bad_request message;
+      Error_length_required message;
+      Error_payload_too_large message;
+      Error_unsupported_media_type message;
+      Error_internal message;
+      Error_bad_gateway message;
+      Error_service_unavailable message ]
+
+(* 保存済みの MIME type に改行が含まれていても、ヘッダーは追加されない *)
+let test_content_type_is_single_line () =
+  let mime_type = "text/html; x=\"\\\nx-injected: yes\"" in
+  List.iter (fun kind ->
+    let response = Http_response.create kind in
+    check (option string) "Content-Type" (Some "text/html; x=\"\\ x-injected: yes\"")
+      (get_header response "content-type"))
+    [ Http_response.Success_blob { data = "a"; mime_type; size = 1 };
+      Success_blob_stream { body = Body.of_string "a"; mime_type; size = 1 };
+      Success_metadata { mime_type; size = 1 };
+      Success_blob_range { body = Body.of_string "a"; mime_type; start = 0; end_ = 0; total = 1 } ]
+
 let tests = [
+  test_case "Content-Type is a single line" `Quick test_content_type_is_single_line;
+  test_case "X-Reason is a single line" `Quick test_reason_header_is_single_line;
   test_case "Success_blob response" `Quick test_success_blob;
   test_case "Success_metadata response" `Quick test_success_metadata;
   test_case "Success_blob_range response" `Quick test_success_blob_range;

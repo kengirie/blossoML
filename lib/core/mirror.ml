@@ -17,7 +17,10 @@ let parse_request json_str =
   | Yojson.Json_error msg ->
       Error (Domain.Mirror_invalid_url (Printf.sprintf "invalid JSON: %s" msg))
 
-(** Validate mirror URL: must be http or https *)
+let has_control_characters =
+  String.exists (fun c -> Char.code c < 0x20 || c = '\x7f')
+
+(** Validate mirror URL: must be http or https, without control characters *)
 let validate_url url =
   (* Basic URL validation - must start with http:// or https:// *)
   let url_lower = String.lowercase_ascii url in
@@ -25,6 +28,8 @@ let validate_url url =
     Error (Domain.Mirror_invalid_url "URL too short")
   else if not (String.sub url_lower 0 7 = "http://" || String.sub url_lower 0 8 = "https://") then
     Error (Domain.Mirror_invalid_url "URL must use http or https scheme")
+  else if has_control_characters url then
+    Error (Domain.Mirror_invalid_url "URL must not contain control characters")
   else
     Ok ()
 

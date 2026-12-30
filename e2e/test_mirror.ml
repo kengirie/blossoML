@@ -399,6 +399,16 @@ let test_mirror_oversized_body ~sw ~env =
     if response.status <> 413 then
       failwith (Printf.sprintf "Expected 413 for oversized body, got %d" response.status)
 
+(** Test: a line break in the URL is rejected and does not add response headers *)
+let test_mirror_url_with_line_break ~sw ~env =
+  match mirror_ssrf_request ~sw ~env "http://nonexistent.invalid/x\\r\\nx-injected: yes" with
+  | Error e -> failwith ("Request failed unexpectedly: " ^ e)
+  | Ok response ->
+    if response.status <> 400 then
+      failwith (Printf.sprintf "Expected 400 for a line break in the URL, got %d" response.status);
+    if List.mem_assoc "x-injected" response.headers then
+      failwith "The URL added a header to the response"
+
 (** All tests *)
 let tests = [
   ("mirror basic", test_mirror_basic);
@@ -408,6 +418,7 @@ let tests = [
   ("mirror missing url", test_mirror_missing_url);
   ("mirror invalid URL scheme", test_mirror_invalid_url_scheme);
   ("mirror sha256 mismatch", test_mirror_sha256_mismatch);
+  ("mirror URL with line break", test_mirror_url_with_line_break);
   ("mirror expired auth", test_mirror_expired_auth);
   ("mirror response format", test_mirror_response_format);
   ("mirror SSRF: localhost blocked", test_mirror_ssrf_localhost);
