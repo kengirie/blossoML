@@ -171,30 +171,25 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
           if is_owner then Ok ()
           else Error (Domain.Forbidden "Not authorized to delete this blob")
         in
-        (* 3. 所有関係を削除 *)
-        let* () = Db.remove_owner db ~sha256 ~pubkey in
-        (* 4. 残りの所有者数を確認 *)
-        let* count = Db.count_owners db ~sha256 in
-        if count > 0 then
-          (* 他の所有者がいる場合は所有関係の削除のみで終了 *)
-          Ok ()
-        else begin
-          (* 所有者がいなくなった場合はblob自体を削除（DB論理削除 → ファイル物理削除） *)
-          let* () = Db.delete db ~sha256 in
-          match Storage.unlink storage ~path:sha256 with
-          | Ok () -> Ok ()
-          | Error (Domain.Blob_not_found _) ->
-              (* ファイルが既に存在しない場合は成功扱い *)
-              Ok ()
-          | Error e ->
-              (* エラーをログ出力して調査用に記録 *)
-              Eio.traceln "WARNING: Failed to unlink file %s: %s" sha256
-                (match e with
-                 | Domain.Storage_error msg -> msg
-                 | Domain.Forbidden msg -> msg
-                 | _ -> "Unknown error");
-              Error e
-        end
+        (* 3. 所有関係を削除（所有者がいなくなった場合はblobの論理削除も同時に行う） *)
+        let* removal = Db.remove_owner db ~sha256 ~pubkey in
+        match removal with
+        | Db_intf.Still_owned -> Ok ()
+        | Db_intf.Deleted ->
+            (* 4. DBに反映できた後でファイルを物理削除 *)
+            match Storage.unlink storage ~path:sha256 with
+            | Ok () -> Ok ()
+            | Error (Domain.Blob_not_found _) ->
+                (* ファイルが既に存在しない場合は成功扱い *)
+                Ok ()
+            | Error e ->
+                (* エラーをログ出力して調査用に記録 *)
+                Eio.traceln "WARNING: Failed to unlink file %s: %s" sha256
+                  (match e with
+                   | Domain.Storage_error msg -> msg
+                   | Domain.Forbidden msg -> msg
+                   | _ -> "Unknown error");
+                Error e
 
   let mirror ~sw ~env ~storage ~db ~url ~uploader ~max_size ~validate =
     (* 1. リモートURLからblobをダウンロード *)

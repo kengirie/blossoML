@@ -280,16 +280,6 @@ let get db ~sha256 =
   | Ok None -> Error (Domain.Blob_not_found sha256)
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let delete db ~sha256 =
-  let result =
-    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
-      C.exec Db.delete_blob sha256
-    ) db
-  in
-  match result with
-  | Ok () -> Ok ()
-  | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
-
 let has_owner db ~sha256 ~pubkey =
   let result =
     with_connection (fun (module C : Caqti_eio.CONNECTION) ->
@@ -304,21 +294,18 @@ let has_owner db ~sha256 ~pubkey =
 let remove_owner db ~sha256 ~pubkey =
   let result =
     with_connection (fun (module C : Caqti_eio.CONNECTION) ->
-      C.exec Db.remove_owner (sha256, pubkey)
+      in_transaction (module C) (fun () ->
+        let open Syntax in
+        let* () = C.exec Db.remove_owner (sha256, pubkey) in
+        let* remaining = C.find Db.count_owners sha256 in
+        if remaining > 0 then Ok Db_intf.Still_owned
+        else
+          let* () = C.exec Db.delete_blob sha256 in
+          Ok Db_intf.Deleted)
     ) db
   in
   match result with
-  | Ok () -> Ok ()
-  | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
-
-let count_owners db ~sha256 =
-  let result =
-    with_connection (fun (module C : Caqti_eio.CONNECTION) ->
-      C.find Db.count_owners sha256
-    ) db
-  in
-  match result with
-  | Ok count -> Ok count
+  | Ok removal -> Ok removal
   | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
 let list_owners db ~sha256 =
@@ -385,10 +372,8 @@ module Impl : Db_intf.S with type t = t = struct
   type nonrec t = t
   let save = save
   let get = get
-  let delete = delete
   let has_owner = has_owner
   let remove_owner = remove_owner
-  let count_owners = count_owners
   let list_owners = list_owners
   let list_by_pubkey = list_by_pubkey
   let save_report = save_report

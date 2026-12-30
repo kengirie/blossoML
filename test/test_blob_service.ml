@@ -19,15 +19,16 @@ module Hooked_db = struct
   include Blossom_db.Impl
 
   let before_save : (unit -> unit) ref = ref ignore
-  let before_delete : (unit -> unit) ref = ref ignore
+  let after_remove_owner : (unit -> unit) ref = ref ignore
 
   let save db ~sha256 ~size ~mime_type ~owner =
     !before_save ();
     Blossom_db.Impl.save db ~sha256 ~size ~mime_type ~owner
 
-  let delete db ~sha256 =
-    !before_delete ();
-    Blossom_db.Impl.delete db ~sha256
+  let remove_owner db ~sha256 ~pubkey =
+    let result = Blossom_db.Impl.remove_owner db ~sha256 ~pubkey in
+    !after_remove_owner ();
+    result
 end
 
 module Service = Blob_service.Make (Hooked_storage) (Hooked_db)
@@ -35,7 +36,7 @@ module Service = Blob_service.Make (Hooked_storage) (Hooked_db)
 let reset_hooks () =
   Hooked_storage.after_commit := ignore;
   Hooked_db.before_save := ignore;
-  Hooked_db.before_delete := ignore
+  Hooked_db.after_remove_owner := ignore
 
 type ctx = {
   sw : Eio.Switch.t;
@@ -170,7 +171,7 @@ let test_delete_by_non_owner_during_put ctx =
 let test_put_during_delete ctx =
   let _ = ok "bob put" (put ctx bob) in
   let bob_delete, alice_put =
-    interleave ctx ~hook:Hooked_db.before_delete
+    interleave ctx ~hook:Hooked_db.after_remove_owner
       ~first:(fun () -> delete ctx bob) ~second:(fun () -> put ctx alice)
   in
   ok "bob delete" bob_delete;
@@ -183,7 +184,7 @@ let test_random_interleavings ctx =
   let jitter () = Eio.Time.sleep ctx.clock (Random.float 0.002) in
   Hooked_storage.after_commit := jitter;
   Hooked_db.before_save := jitter;
-  Hooked_db.before_delete := jitter;
+  Hooked_db.after_remove_owner := jitter;
   List.init 4 (fun i -> String.make 64 (Char.chr (Char.code '0' + i)))
   |> Eio.Fiber.List.iter (fun user ->
     for _ = 1 to 5 do
@@ -230,7 +231,7 @@ let test_cancelled_put ctx =
   let _ = ok "bob put" (put ctx bob) in
   let bob_delete, () =
     (* [second] は必ず自分で終わるので、それより先に [first] を再開しない *)
-    interleave ctx ~max_wait:30.0 ~hook:Hooked_db.before_delete
+    interleave ctx ~max_wait:30.0 ~hook:Hooked_db.after_remove_owner
       ~first:(fun () -> delete ctx bob)
       ~second:(fun () -> cancel_after_start (fun () -> put ctx alice);
         check (list string) "cancelled while waiting" [ sha256 ] (files ctx))
@@ -258,15 +259,30 @@ let exec ctx sql =
   |> Result.map_error (fun e -> Domain.Storage_error (Caqti.Error.show e))
   |> ok "exec"
 
-(* [table] への書き込みが失敗する状態で PUT し、失敗することを確認する *)
-let put_with_db_failure ctx ~table uploader =
+let check_storage_error what = function
+  | Error (Domain.Storage_error _) -> ()
+  | Error e -> failf "%s: expected Storage_error, got %s" what (error_to_string e)
+  | Ok _ -> failf "%s should fail" what
+
+(* [write]（例: "INSERT ON blobs"）が失敗する状態で [f] を実行する *)
+let with_db_failure ctx ~write f =
   exec ctx (Printf.sprintf
-    "CREATE TRIGGER fail_insert BEFORE INSERT ON %s BEGIN SELECT RAISE(ABORT, 'injected'); END" table);
-  (match put ctx uploader with
-   | Error (Domain.Storage_error _) -> ()
-   | Error e -> failf "expected Storage_error, got %s" (error_to_string e)
-   | Ok _ -> fail "PUT should fail");
-  exec ctx "DROP TRIGGER fail_insert"
+    "CREATE TRIGGER fail_write BEFORE %s BEGIN SELECT RAISE(ABORT, 'injected'); END" write);
+  f ();
+  exec ctx "DROP TRIGGER fail_write"
+
+(* 他のプロセスが DB を読んでいて COMMIT が失敗する状態で [f] を実行する *)
+let with_failing_commit ctx f =
+  let reader = { ctx with db = ok "open reader" (ctx.open_db ()) } in
+  exec reader "BEGIN";
+  let _ = ok "read" (Blossom_db.get reader.db ~sha256) in
+  f ();
+  exec reader "COMMIT";
+  reader
+
+let put_with_db_failure ctx ~table uploader =
+  with_db_failure ctx ~write:("INSERT ON " ^ table) (fun () ->
+    check_storage_error "PUT" (put ctx uploader))
 
 let check_no_row ctx =
   match Blossom_db.get ctx.db ~sha256 with
@@ -312,14 +328,8 @@ let test_failed_put_leaves_nothing ~table ctx =
    後のリクエストには影響しない *)
 let test_failed_commit_is_rolled_back ctx =
   let _ = ok "bob put" (put ctx bob) in
-  let reader = { ctx with db = ok "open reader" (ctx.open_db ()) } in
-  exec reader "BEGIN";
-  let _ = ok "read" (Blossom_db.get reader.db ~sha256) in
-  (match put ctx alice with
-   | Error (Domain.Storage_error _) -> ()
-   | Error e -> failf "expected Storage_error, got %s" (error_to_string e)
-   | Ok _ -> fail "PUT should fail while the database is being read");
-  exec reader "COMMIT";
+  let reader = with_failing_commit ctx (fun () ->
+    check_storage_error "PUT" (put ctx alice)) in
   check_readable ctx;
   check (list string) "only bob is an owner" [ bob ]
     (ok "list_owners" (Blossom_db.list_owners ctx.db ~sha256));
@@ -354,6 +364,28 @@ let test_rejected_put_changes_nothing ctx =
   check (list string) "only the blob" [ sha256 ] (files ctx);
   check (list string) "alice is still the only owner" [ alice ] (owners ())
 
+(* #23: DB 操作が失敗した DELETE は何も変えず、後からやり直せる *)
+let test_failed_delete_changes_nothing ~fail_during ctx =
+  let _ = ok "alice put" (put ctx alice) in
+  fail_during ctx (fun () -> check_storage_error "DELETE" (delete ctx alice));
+  check_readable ctx;
+  check (list string) "alice is still the owner" [ alice ]
+    (ok "list_owners" (Blossom_db.list_owners ctx.db ~sha256));
+  ok "retry" (delete ctx alice);
+  check (list string) "no files left" [] (files ctx);
+  check_no_row ctx
+
+let test_delete_by_one_of_two_owners ctx =
+  let _ = ok "alice put" (put ctx alice) in
+  let _ = ok "bob put" (put ctx bob) in
+  ok "alice delete" (delete ctx alice);
+  check_readable ctx;
+  check (list string) "bob is still an owner" [ bob ]
+    (ok "list_owners" (Blossom_db.list_owners ctx.db ~sha256));
+  let _ = ok "row is still stored" (Blossom_db.get ctx.db ~sha256) in
+  ok "bob delete" (delete ctx bob);
+  check (list string) "no files left" [] (files ctx)
+
 let tests = [
   test_case "PUT survives concurrent DELETE by the only owner" `Quick
     (with_service test_put_during_owner_delete);
@@ -373,6 +405,17 @@ let tests = [
     (with_service test_cancelled_commit_completes);
   test_case "failed COMMIT does not affect later requests" `Quick
     (with_service test_failed_commit_is_rolled_back);
+  test_case "failed DELETE changes nothing (blob_owners)" `Quick
+    (with_service (test_failed_delete_changes_nothing
+      ~fail_during:(with_db_failure ~write:"DELETE ON blob_owners")));
+  test_case "failed DELETE changes nothing (blobs)" `Quick
+    (with_service (test_failed_delete_changes_nothing
+      ~fail_during:(with_db_failure ~write:"UPDATE ON blobs")));
+  test_case "failed DELETE changes nothing (COMMIT)" `Quick
+    (with_service (test_failed_delete_changes_nothing
+      ~fail_during:(fun ctx f -> ignore (with_failing_commit ctx f))));
+  test_case "DELETE by one of two owners" `Quick
+    (with_service test_delete_by_one_of_two_owners);
   test_case "rejected PUT changes nothing" `Quick
     (with_service test_rejected_put_changes_nothing);
 ]
