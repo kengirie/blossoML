@@ -7,12 +7,14 @@ module type S = sig
   (** DB接続/プールの型 *)
   type t
 
-  (** Blobメタデータを保存する *)
+  (** Blobメタデータを保存し、[owner] を所有者に追加する（既に所有者なら何もしない）。
+      1つのトランザクションで行い、失敗した場合はどちらも反映しない *)
   val save :
     t ->
     sha256:string ->
     size:int ->
     mime_type:string ->
+    owner:string ->
     (unit, Domain.error) result
 
   (** Blobメタデータを取得する *)
@@ -25,13 +27,6 @@ module type S = sig
   val delete :
     t ->
     sha256:string ->
-    (unit, Domain.error) result
-
-  (** Blobに所有者を追加する（重複時は何もしない） *)
-  val add_owner :
-    t ->
-    sha256:string ->
-    pubkey:string ->
     (unit, Domain.error) result
 
   (** 指定pubkeyがBlobの所有者かどうか判定する *)

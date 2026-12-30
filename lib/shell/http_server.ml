@@ -270,40 +270,21 @@ let handle_report ~clock ~db body =
         (List.length report.entries);
       Ok Http_response.Success_report
 
-(** upload/mirror 共通の後処理:
-    検出されたMIME typeのPolicyチェック → SHA256とxタグの照合 →
-    いずれか失敗時は保存済みblobを削除。成功時はdescriptorを構築する *)
-let finalize_stored_blob ~clock ~data_dir ~db ~base_url ~auth_header ~current_time ~pubkey
-    ~context (hash, size, detected_mime_type) =
-  let policy = Policy.default_policy in
-  let delete_blob () =
-    ignore (BlobService.delete ~storage:data_dir ~db ~sha256:hash ~pubkey)
-  in
-  (* 検出されたMIME typeでPolicyチェック（違反時は保存したファイルを削除） *)
-  let* () =
-    match Policy.check_mime_type ~policy detected_mime_type with
-    | Ok () -> Ok ()
-    | Error e ->
-        Eio.traceln "MIME type policy violation, deleting %s blob: %s (type: %s)"
-          context hash detected_mime_type;
-        delete_blob ();
-        Error (error_to_response_kind e)
-  in
-  (* SHA256とxタグの照合を行う（照合失敗時は保存したファイルを削除） *)
-  let* _pubkey =
-    match Auth.validate_upload_auth ~header:auth_header ~sha256:hash ~current_time with
-    | Ok p -> Ok p
-    | Error e ->
-        Eio.traceln "SHA256 mismatch, deleting %s blob: %s" context hash;
-        delete_blob ();
-        Error (error_to_response_kind e)
-  in
-  Eio.traceln "%s successful: %s (%d bytes, %s)" context hash size detected_mime_type;
-  Ok {
+(** upload/mirror 共通の保存前の検証:
+    検出されたMIME typeのPolicyチェック → SHA256とxタグの照合 *)
+let validate_received ~auth_header ~current_time ~sha256 ~mime_type =
+  let* () = Policy.check_mime_type ~policy:Policy.default_policy mime_type in
+  let* _pubkey = Auth.validate_upload_auth ~header:auth_header ~sha256 ~current_time in
+  Ok ()
+
+(** upload/mirror 共通: 保存したblobのdescriptorを構築する *)
+let stored_descriptor ~clock ~base_url ~context (hash, size, mime_type) =
+  Eio.traceln "%s successful: %s (%d bytes, %s)" context hash size mime_type;
+  {
     Domain.url = Printf.sprintf "%s/%s" base_url hash;
     sha256 = hash;
     size;
-    mime_type = detected_mime_type;
+    mime_type;
     uploaded = Int64.of_float (Eio.Time.now clock);
   }
 
@@ -330,19 +311,23 @@ let handle_upload ~clock ~data_dir ~db ~base_url ~headers ~body =
   let* () =
     of_domain (if content_length > 0 then Policy.check_size ~policy content_length else Ok ())
   in
-  (* ストリーミング中にサイズ制限を適用、バイト検査でMIME type検出
+  (* ストリーミング中にサイズ制限を適用、バイト検査でMIME type検出、保存前に検証
      検出できない場合はクライアント提供のContent-Typeをフォールバックとして使用 *)
   let* stored =
-    match BlobService.save ~storage:data_dir ~db ~body ~mime_type:fallback ~uploader:pubkey ~max_size:policy.max_size with
+    match BlobService.save ~storage:data_dir ~db ~body ~mime_type:fallback ~uploader:pubkey ~max_size:policy.max_size
+            ~validate:(validate_received ~auth_header ~current_time) with
     | Ok s -> Ok s
     | Error e ->
-        Eio.traceln "Save failed: %s" (match e with Domain.Storage_error m -> m | _ -> "Unknown error");
+        Eio.traceln "Save failed: %s"
+          (match e with
+           | Domain.Storage_error m -> m
+           | Domain.Auth_error m -> m
+           | Domain.Unsupported_media_type m -> m
+           | Domain.Invalid_content_type m -> m
+           | _ -> "Unknown error");
         Error (error_to_response_kind e)
   in
-  let* descriptor =
-    finalize_stored_blob ~clock ~data_dir ~db ~base_url ~auth_header ~current_time ~pubkey
-      ~context:"Upload" stored
-  in
+  let descriptor = stored_descriptor ~clock ~base_url ~context:"Upload" stored in
   Eio.traceln "Upload response: %s" (Http_response.descriptor_to_json descriptor);
   Ok (Http_response.Success_upload descriptor)
 
@@ -381,9 +366,10 @@ let handle_mirror ~sw ~env ~clock ~data_dir ~db ~base_url ~headers ~body =
   let* mirror_req = of_domain (Mirror.parse_request body_str) in
   let* () = of_domain (Mirror.validate_url mirror_req.url) in
   let policy = Policy.default_policy in
-  (* リモートURLからblobをダウンロードして保存（バイト検査でMIME type検出） *)
+  (* リモートURLからblobをダウンロードし、検証してから保存（バイト検査でMIME type検出） *)
   let* stored =
-    match BlobService.mirror ~sw ~env ~storage:data_dir ~db ~url:mirror_req.url ~uploader:pubkey ~max_size:policy.max_size with
+    match BlobService.mirror ~sw ~env ~storage:data_dir ~db ~url:mirror_req.url ~uploader:pubkey ~max_size:policy.max_size
+            ~validate:(validate_received ~auth_header ~current_time) with
     | Ok s -> Ok s
     | Error e ->
         Eio.traceln "Mirror failed: %s"
@@ -392,14 +378,12 @@ let handle_mirror ~sw ~env ~clock ~data_dir ~db ~base_url ~headers ~body =
            | Domain.Mirror_ssrf_blocked m -> m
            | Domain.Mirror_invalid_url m -> m
            | Domain.Storage_error m -> m
+           | Domain.Auth_error m -> m
+           | Domain.Unsupported_media_type m -> m
            | _ -> "Unknown error");
         Error (error_to_response_kind e)
   in
-  let* descriptor =
-    finalize_stored_blob ~clock ~data_dir ~db ~base_url ~auth_header ~current_time ~pubkey
-      ~context:"Mirror" stored
-  in
-  Ok (Http_response.Success_upload descriptor)
+  Ok (Http_response.Success_upload (stored_descriptor ~clock ~base_url ~context:"Mirror" stored))
 
 (** ルーティング: メソッドとパスからハンドラーを選択する
 

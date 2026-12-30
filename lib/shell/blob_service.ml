@@ -2,13 +2,19 @@
 
 open Blossom_core
 
+(** 受信したデータを保存してよいか判定する関数。
+    [mime_type] はバイト検査（検出できない場合はフォールバック）で決まった値 *)
+type validate = sha256:string -> mime_type:string -> (unit, Domain.error) result
+
 (** Blob_serviceのシグネチャ *)
 module type S = sig
   type storage
   type db
 
-  (** Blobを保存する（ストリーミング受信 → SHA256計算 → ファイル保存 → DB保存 → 所有者追加）
-      max_size: 最大サイズ（バイト）。超過時はエラーを返す *)
+  (** Blobを保存する（ストリーミング受信 → SHA256計算 → 検証 → ファイル保存 → DB保存 → 所有者追加）
+      max_size: 最大サイズ（バイト）。超過時はエラーを返す
+      validate: 保存前の検証。[Error] の場合は受信したデータを破棄し、
+      既存のblobやその所有者には何も影響を与えない *)
   val save :
     storage:storage ->
     db:db ->
@@ -16,6 +22,7 @@ module type S = sig
     mime_type:string ->
     uploader:string ->
     max_size:int ->
+    validate:validate ->
     (string * int * string, Domain.error) result  (* sha256, size, mime_type *)
 
   (** Blobを取得する（DB取得 → ストリーミング返却） *)
@@ -63,6 +70,7 @@ module type S = sig
     url:string ->
     uploader:string ->
     max_size:int ->
+    validate:validate ->
     (string * int * string, Domain.error) result  (* sha256, size, mime_type *)
 end
 
@@ -97,7 +105,7 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
       url = "/";
     }
 
-  let save ~storage ~db ~body ~mime_type:fallback_mime_type ~uploader ~max_size =
+  let save ~storage ~db ~body ~mime_type:fallback_mime_type ~uploader ~max_size ~validate =
     (* 一時ファイルに受信（サイズ制限付き）。時間がかかるためロックの外で行う *)
     let* received = Storage.receive storage ~body ~max_size in
     Fun.protect ~finally:(fun () -> Storage.discard storage received) @@ fun () ->
@@ -107,24 +115,20 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
       Option.bind received.first_chunk Mime_detect.detect_from_bytes
       |> Option.value ~default:fallback_mime_type
     in
+    let* () = validate ~sha256 ~mime_type:final_mime_type in
     (* ファイルの存在確認から所有者の追加までを、同じblobの他の保存・削除と排他する *)
     Keyed_lock.with_lock locks sha256 @@ fun () ->
-    let* () = Storage.commit storage received in
-    (* DB操作失敗時はファイルも削除してエラーを返す *)
-    let cleanup_on_error = function
-      | Ok v -> Ok v
-      | Error e ->
-          let _ = Storage.unlink storage ~path:sha256 in
-          Error e
-    in
-    (* DBにメタデータを保存（既存blobの場合は何もしない） *)
-    let* () =
-      cleanup_on_error
-        (Db.save db ~sha256 ~size:received.size ~mime_type:final_mime_type)
-    in
-    (* 所有者を追加（重複時は何もしない） *)
-    let* () = cleanup_on_error (Db.add_owner db ~sha256 ~pubkey:uploader) in
-    Ok (sha256, received.size, final_mime_type)
+    let* committed = Storage.commit storage received in
+    (* DBにメタデータと所有者を保存 *)
+    match Db.save db ~sha256 ~size:received.size ~mime_type:final_mime_type ~owner:uploader with
+    | Ok () -> Ok (sha256, received.size, final_mime_type)
+    | Error e ->
+        (* このリクエストが置いたファイルだけを削除する。
+           既にあったファイルは他のユーザーのものかもしれないので残す *)
+        (match committed with
+         | Storage_intf.Created -> ignore (Storage.unlink storage ~path:sha256)
+         | Storage_intf.Already_exists -> ());
+        Error e
 
   let get_metadata ~storage ~db ~sha256 =
     match Db.get db ~sha256 with
@@ -192,7 +196,7 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
               Error e
         end
 
-  let mirror ~sw ~env ~storage ~db ~url ~uploader ~max_size =
+  let mirror ~sw ~env ~storage ~db ~url ~uploader ~max_size ~validate =
     (* 1. リモートURLからblobをダウンロード *)
     match Http_client.fetch ~sw ~env url with
     | Error e -> Error e
@@ -203,5 +207,5 @@ module Make (Storage : Storage_intf.S) (Db : Db_intf.S) :
            現在はバイト検査を優先し、検出できない場合のみ octet-stream を使用 *)
         let fallback_mime_type = "application/octet-stream" in
         (* 3. 既存のsave関数を使用して保存（バイト検査はsave内で実行） *)
-        save ~storage ~db ~body:fetch_result.body ~mime_type:fallback_mime_type ~uploader ~max_size
+        save ~storage ~db ~body:fetch_result.body ~mime_type:fallback_mime_type ~uploader ~max_size ~validate
 end

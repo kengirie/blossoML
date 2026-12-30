@@ -343,7 +343,7 @@ let test_upload_with_wrong_t_tag ~sw ~env =
     if response.status <> 401 then
       failwith (Printf.sprintf "Expected 401 for wrong t tag, got %d" response.status)
 
-(** Test: Upload with sha256 mismatch should fail with 401 and blob should be deleted *)
+(** Test: Upload with sha256 mismatch should fail with 401 and blob should not be stored *)
 let test_upload_with_sha256_mismatch ~sw ~env =
   let base_url = Config.base_url in
   let clock = Eio.Stdenv.clock env in
@@ -377,14 +377,58 @@ let test_upload_with_sha256_mismatch ~sw ~env =
     if response.status <> 401 then
       failwith (Printf.sprintf "Expected 401 for sha256 mismatch, got %d" response.status);
 
-    (* Verify the blob was deleted after sha256 mismatch *)
+    (* Verify the blob was not stored after sha256 mismatch *)
     let get_url = base_url ^ "/" ^ actual_sha256 in
     let get_result = Http_client.get ~sw ~env ~url:get_url () in
     match get_result with
     | Error e -> failwith ("GET request failed unexpectedly: " ^ e)
     | Ok get_response ->
       if get_response.status <> 404 then
-        failwith (Printf.sprintf "Expected 404 for deleted blob after sha256 mismatch, got %d" get_response.status)
+        failwith (Printf.sprintf "Expected 404 for rejected blob after sha256 mismatch, got %d" get_response.status)
+
+(** 自分が所有するblobの再アップロードが拒否されても、既存のblobと所有権が
+    変わらないことを確認する *)
+let check_rejected_reupload_changes_nothing ~sw ~env ~content ~content_type ~x_tag ~expected_status =
+  let base_url = Config.base_url in
+  let now = Eio.Time.now (Eio.Stdenv.clock env) in
+  let expiration = Int64.of_float (now +. 3600.) in
+  let content = Printf.sprintf "%s %f" content now in
+  let sha256 = sha256_hex content in
+  let blob_url = base_url ^ "/" ^ sha256 in
+  let keypair = Nostr_signer.generate_keypair () in
+  let check what expected = function
+    | Error e -> failwith (Printf.sprintf "%s failed unexpectedly: %s" what e)
+    | Ok (response : Http_client.response) ->
+      if response.status <> expected then
+        failwith (Printf.sprintf "%s: expected %d, got %d" what expected response.status)
+  in
+  let upload ~content_type ~x_tag =
+    let auth = Nostr_signer.create_upload_auth ~keypair ~sha256:x_tag ~created_at:now ~expiration in
+    Http_client.put ~sw ~env ~url:(base_url ^ "/upload")
+      ~headers:[
+        ("Authorization", Nostr_signer.to_auth_header auth);
+        ("Content-Type", content_type);
+      ]
+      ~body:content ()
+  in
+  upload ~content_type:"text/plain" ~x_tag:sha256 |> check "first upload" 200;
+  upload ~content_type ~x_tag:(Option.value x_tag ~default:sha256)
+  |> check "rejected upload" expected_status;
+  Http_client.get ~sw ~env ~url:blob_url () |> check "GET after rejected upload" 200;
+  let auth = Nostr_signer.create_delete_auth ~keypair ~sha256 ~created_at:now ~expiration in
+  Http_client.delete ~sw ~env ~url:blob_url
+    ~headers:[("Authorization", Nostr_signer.to_auth_header auth)] ()
+  |> check "DELETE by the owner" 200
+
+(** Test: Re-uploading an owned blob with a mismatched x tag keeps the blob *)
+let test_reupload_with_sha256_mismatch_keeps_blob ~sw ~env =
+  check_rejected_reupload_changes_nothing ~sw ~env ~content:"reupload with wrong x tag"
+    ~content_type:"text/plain" ~x_tag:(Some (String.make 64 'f')) ~expected_status:401
+
+(** Test: Re-uploading an owned blob with an invalid Content-Type keeps the blob *)
+let test_reupload_with_invalid_content_type_keeps_blob ~sw ~env =
+  check_rejected_reupload_changes_nothing ~sw ~env ~content:"reupload with bad type"
+    ~content_type:"not-a-media-type" ~x_tag:None ~expected_status:400
 
 (** Test: Upload without expiration tag should fail with 401 *)
 let test_upload_without_expiration ~sw ~env =
@@ -1247,6 +1291,8 @@ let tests = [
   ("upload with invalid base64", test_upload_with_invalid_base64);
   ("upload with wrong t tag", test_upload_with_wrong_t_tag);
   ("upload with sha256 mismatch", test_upload_with_sha256_mismatch);
+  ("re-upload with sha256 mismatch keeps blob", test_reupload_with_sha256_mismatch_keeps_blob);
+  ("re-upload with invalid Content-Type keeps blob", test_reupload_with_invalid_content_type_keeps_blob);
   ("upload without expiration", test_upload_without_expiration);
   ("upload with wrong kind", test_upload_with_wrong_kind);
   ("upload with future created_at", test_upload_with_future_created_at);

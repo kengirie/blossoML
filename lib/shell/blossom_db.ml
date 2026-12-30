@@ -217,10 +217,26 @@ let init ~env ~sw ~dir =
       | Ok () -> Ok pool
       | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
 
-let save pool ~sha256 ~size ~mime_type =
+(** [f] を1つのトランザクションで実行する。失敗した場合は必ずロールバックする。
+
+    Caqti の [with_transaction] は、COMMIT 自体が失敗したとき（他のプロセスが
+    DB を読んでいる場合など）にロールバックしない。SQLite の接続は1本を
+    使い回すため、トランザクションが開いたまま残ると以後の書き込みがすべて失敗する *)
+let in_transaction (module C : Caqti_eio.CONNECTION) f =
+  match C.with_transaction f with
+  | Ok _ as ok -> ok
+  | Error _ as error ->
+      (* 既にロールバック済みならエラーになるだけなので無視してよい *)
+      ignore (C.rollback ());
+      error
+
+let save pool ~sha256 ~size ~mime_type ~owner =
   let result =
     Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
-      C.exec Db.save_blob (sha256, Some mime_type, Some (Int64.of_int size))
+      in_transaction (module C) (fun () ->
+        let open Syntax in
+        let* () = C.exec Db.save_blob (sha256, Some mime_type, Some (Int64.of_int size)) in
+        C.exec Db.add_owner (sha256, owner))
     ) pool
   in
   match result with
@@ -249,16 +265,6 @@ let delete pool ~sha256 =
   let result =
     Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
       C.exec Db.delete_blob sha256
-    ) pool
-  in
-  match result with
-  | Ok () -> Ok ()
-  | Error e -> Error (Domain.Storage_error (Caqti.Error.show e))
-
-let add_owner pool ~sha256 ~pubkey =
-  let result =
-    Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
-      C.exec Db.add_owner (sha256, pubkey)
     ) pool
   in
   match result with
@@ -334,7 +340,7 @@ let list_by_pubkey pool ~pubkey ~since ~until ~cursor ~limit =
 let save_report pool ~(report : Report.t) ~received_at =
   let result =
     Caqti_eio.Pool.use (fun (module C : Caqti_eio.CONNECTION) ->
-      C.with_transaction (fun () ->
+      in_transaction (module C) (fun () ->
         let open Syntax in
         let* () =
           C.exec Db.insert_report_event
@@ -361,7 +367,6 @@ module Impl : Db_intf.S with type t = t = struct
   let save = save
   let get = get
   let delete = delete
-  let add_owner = add_owner
   let has_owner = has_owner
   let remove_owner = remove_owner
   let count_owners = count_owners
