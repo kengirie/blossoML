@@ -39,6 +39,7 @@ let reset_hooks () =
   Hooked_db.after_remove_owner := ignore
 
 type ctx = {
+  env : Eio_unix.Stdenv.base;
   sw : Eio.Switch.t;
   clock : float Eio.Time.clock_ty Eio.Std.r;
   storage : Storage_eio.Impl.t;
@@ -55,6 +56,7 @@ let error_to_string = function
   | Domain.Blob_not_found _ -> "Blob_not_found"
   | Domain.Forbidden m -> "Forbidden: " ^ m
   | Domain.Storage_error m -> "Storage_error: " ^ m
+  | Domain.Body_error m -> "Body_error: " ^ m
   | Domain.Payload_too_large _ -> "Payload_too_large"
   | _ -> "other error"
 
@@ -81,7 +83,7 @@ let with_service f () =
     prerr_endline "blob service test timed out";
     exit 1);
   let open_db () = Blossom_db.init ~env ~sw ~dir:db_dir in
-  f { sw; clock; storage; db = ok "init" (open_db ()); open_db }
+  f { env; sw; clock; storage; db = ok "init" (open_db ()); open_db }
 
 (* 実際のリクエストと同じくストリームのボディを作る
    （Body.of_string のボディは Piaf.Body.fold_string が完了しない） *)
@@ -205,6 +207,35 @@ let test_no_temp_files_left ctx =
    | Error (Domain.Payload_too_large _) -> ()
    | _ -> fail "expected Payload_too_large");
   check (list string) "only the blob" [ sha256 ] (files ctx)
+
+(* 送信側が Content-Length より短く切断した場合は、サーバー内部のエラーと区別する *)
+let test_truncated_body ({ env; _ } as ctx) =
+  let listener = Eio.Net.listen ~sw:ctx.sw ~backlog:1 (Eio.Stdenv.net env)
+    (`Tcp (Eio.Net.Ipaddr.V4.loopback, 0)) in
+  let port = match Eio.Net.listening_addr listener with
+    | `Tcp (_, port) -> port
+    | `Unix _ -> assert false
+  in
+  let body =
+    Eio.Fiber.pair
+      (fun () ->
+        Eio.Switch.run @@ fun sw ->
+        let flow, _ = Eio.Net.accept ~sw listener in
+        let _ = Eio.Buf_read.(line (of_flow ~max_size:4096 flow)) in
+        Eio.Flow.copy_string "HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\nshort" flow)
+      (fun () ->
+        Piaf.Client.Oneshot.get ~sw:ctx.sw env
+          (Uri.of_string (Printf.sprintf "http://127.0.0.1:%d/" port)))
+    |> snd
+    |> function
+      | Ok response -> response.Piaf.Response.body
+      | Error e -> failf "request failed: %s" (Piaf.Error.to_string e)
+  in
+  (match put ctx ~body alice with
+   | Error (Domain.Body_error _) -> ()
+   | Error e -> failf "expected Body_error, got %s" (error_to_string e)
+   | Ok _ -> fail "PUT should fail");
+  check (list string) "no files left" [] (files ctx)
 
 let test_empty_blob ctx =
   let empty_sha256 = Digestif.SHA256.(to_hex (digest_string "")) in
@@ -399,6 +430,8 @@ let tests = [
     (with_service test_random_interleavings);
   test_case "no temporary files left" `Quick (with_service test_no_temp_files_left);
   test_case "empty blob" `Quick (with_service test_empty_blob);
+  test_case "truncated body" `Quick
+    (with_service test_truncated_body);
   test_case "cancelled PUT leaves nothing behind" `Quick
     (with_service test_cancelled_put);
   test_case "cancellation does not interrupt the commit" `Quick

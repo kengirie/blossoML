@@ -10,7 +10,8 @@ type error =
   | Invalid_hash of string
   | Invalid_size of int
   | Blob_not_found of string
-  | Storage_error of string
+  | Storage_error of string         (* internal failure -> 500, detail for logging *)
+  | Body_error of string            (* failed to receive a body -> 400 (mirror: 502) *)
   | Payload_too_large of int * int  (* actual_size, max_size *)
   | Auth_error of string            (* authentication failure -> 401 *)
   | Forbidden of string             (* authorization failure -> 403 *)
